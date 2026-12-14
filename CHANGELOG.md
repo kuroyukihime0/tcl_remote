@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- 收敛 `.github/workflows/cd.yml` 触发条件为仅在推送 `v*` 标签或手动 `workflow_dispatch` 时运行，避免 Git Flow 推送 `main` / `develop` / `v*` 时重复触发 3 次全平台 CD 构建。
+
 ## [1.2.1] - 2026-12-14
 
 ### Fixed
