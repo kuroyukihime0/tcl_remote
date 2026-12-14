@@ -74,6 +74,9 @@ expect object PlatformBridge {
     fun clearCloudSession()
     fun decodeImageBitmap(bytes: ByteArray): ImageBitmap?
 
+    suspend fun requestYiDunCaptcha(captchaId: String): Result<String>
+    suspend fun cloudSendSmsVerifyCode(phone: String, validate: String): Result<Unit>
+    suspend fun cloudLoginWithSmsCode(phone: String, code: String): Result<TclAccountSession>
     suspend fun cloudLoginWithPassword(phone: String, password: String): Result<TclAccountSession>
     suspend fun cloudRefreshToken(session: TclAccountSession): Result<TclAccountSession>
     suspend fun cloudFetchUserInfo(session: TclAccountSession): Result<TclAccountSession>

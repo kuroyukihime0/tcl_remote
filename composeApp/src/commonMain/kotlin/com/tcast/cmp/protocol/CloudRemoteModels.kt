@@ -2,6 +2,10 @@ package com.tcast.cmp.protocol
 
 class CloudTokenExpiredException(message: String) : Exception(message)
 
+class CloudCaptchaCancelledException(message: String = "已取消人机安全验证") : Exception(message)
+
+const val TCL_YIDUN_CAPTCHA_ID_CN = "3d52897607474bf787201909fb95a880"
+
 /**
  * Persisted TCL Honghu account session credentials used for WAN remote control.
  */
@@ -100,6 +104,9 @@ data class CloudLoginResult(
 data class CloudRemoteUiState(
     val session: TclAccountSession? = null,
     val isLoggingIn: Boolean = false,
+    val isSendingSmsCode: Boolean = false,
+    val smsCooldownSeconds: Int = 0,
+    val smsStatusHint: String? = null,
     val loginError: String? = null,
     val familyInfo: CloudFamilyInfo? = null,
     val selectedDeviceId: String? = null,

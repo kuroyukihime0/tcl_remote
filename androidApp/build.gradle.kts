@@ -72,4 +72,8 @@ android {
 dependencies {
     implementation(projects.composeApp)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.yidun.captcha) {
+        exclude(group = "com.android.support")
+    }
+    implementation(libs.glide)
 }

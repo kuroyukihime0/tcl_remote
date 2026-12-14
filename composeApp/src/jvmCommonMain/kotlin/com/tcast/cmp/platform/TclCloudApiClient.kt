@@ -76,6 +76,68 @@ object TclCloudApiClient {
     // 1. TCL Honghu Account API (https://ch.account.tcl.com)
     // -------------------------------------------------------------------------
 
+    suspend fun sendSmsVerifyCode(
+        phone: String,
+        validate: String,
+        clientDeviceId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanPhone = phone.trim()
+            val cleanValidate = validate.trim()
+            require(Regex("^1\\d{10}$").matches(cleanPhone)) { "请输入有效的 11 位手机号" }
+            require(cleanValidate.isNotEmpty()) { "安全验证票据为空，请重新验证" }
+
+            val payload = buildJsonObject {
+                put("validate", cleanValidate)
+                put("bindName", cleanPhone)
+                put("bindType", 3) // AccountConstants.VerifyCodeBindType.PHONE
+                put("sceneType", 2) // AccountConstants.VerifyCodeSceneType.LOGIN
+                put("areaCode", "+86")
+                put("language", "cn")
+            }.toString()
+
+            executeAccountRequestWithKeyRetry(
+                method = "POST",
+                pathAndQuery = "/identify/common/sendVerifyCodeWithNetEase",
+                plainJsonBody = payload,
+                authToken = null,
+                clientDeviceId = clientDeviceId,
+                encryptBody = true
+            )
+            Unit
+        }
+    }
+
+    suspend fun loginWithSmsCode(
+        phone: String,
+        code: String,
+        clientDeviceId: String
+    ): Result<TclAccountSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanPhone = phone.trim()
+            val cleanCode = code.trim()
+            require(Regex("^1\\d{10}$").matches(cleanPhone)) { "请输入有效的 11 位手机号" }
+            require(cleanCode.length in 4..8) { "请输入有效的短信验证码" }
+
+            val payload = buildJsonObject {
+                put("loginName", cleanPhone)
+                put("code", cleanCode)
+                put("countryCode", "CN")
+                put("areaCode", "+86")
+            }.toString()
+
+            val respJson = executeAccountRequestWithKeyRetry(
+                method = "POST",
+                pathAndQuery = "/identify/quickLogin",
+                plainJsonBody = payload,
+                authToken = null,
+                clientDeviceId = clientDeviceId,
+                encryptBody = true
+            )
+            parseAccessInfoToSession(respJson, fallbackPhone = cleanPhone)
+        }
+    }
+
     suspend fun loginWithPassword(
         phone: String,
         password: String,

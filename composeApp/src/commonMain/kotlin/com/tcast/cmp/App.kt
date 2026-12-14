@@ -384,6 +384,8 @@ private fun MainTabContent(
                 cloudState = state.cloud,
                 hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
                 isWide = isWide,
+                onSendSmsCode = { phone -> controller.cloudSendSmsVerifyCode(phone) },
+                onLoginWithSmsCode = { phone, code -> controller.cloudLoginWithSmsCode(phone, code) },
                 onLoginWithPassword = { phone, pwd -> controller.cloudLoginWithPassword(phone, pwd) },
                 onImportManualSession = { id, tok, ref -> controller.cloudImportManualSession(id, tok, ref) },
                 onRefreshSession = { controller.cloudRefreshSession() },

@@ -30,10 +30,14 @@ import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 object AndroidPlatformHooks {
     var appContext: Context? = null
     var apkPickerLauncher: ((callback: (LocalApkItem?) -> Unit) -> Unit)? = null
+    var yidunCaptchaLauncher: ((captchaId: String, callback: (Result<String>) -> Unit) -> Unit)? = null
     var hapticViewRef: WeakReference<View>? = null
 }
 
@@ -383,6 +387,25 @@ actual object PlatformBridge {
     }
 
     private fun deviceModelName(): String = Build.MODEL.orEmpty().ifBlank { "Android" }
+
+    actual suspend fun requestYiDunCaptcha(captchaId: String): Result<String> {
+        val launcher = AndroidPlatformHooks.yidunCaptchaLauncher
+            ?: return Result.failure(IllegalStateException("当前界面未就绪，无法弹出易盾验证"))
+        return suspendCancellableCoroutine { cont ->
+            val completed = AtomicBoolean(false)
+            launcher(captchaId) { result ->
+                if (completed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resume(result)
+                }
+            }
+        }
+    }
+
+    actual suspend fun cloudSendSmsVerifyCode(phone: String, validate: String): Result<Unit> =
+        TclCloudApiClient.sendSmsVerifyCode(phone, validate, getClientDeviceId())
+
+    actual suspend fun cloudLoginWithSmsCode(phone: String, code: String): Result<TclAccountSession> =
+        TclCloudApiClient.loginWithSmsCode(phone, code, getClientDeviceId())
 
     actual suspend fun cloudLoginWithPassword(phone: String, password: String): Result<TclAccountSession> =
         TclCloudApiClient.loginWithPassword(phone, password, getClientDeviceId())

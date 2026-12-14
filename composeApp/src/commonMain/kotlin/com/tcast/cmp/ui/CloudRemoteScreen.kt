@@ -16,12 +16,14 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Login
@@ -76,6 +78,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -103,6 +106,8 @@ fun CloudRemoteScreen(
     cloudState: CloudRemoteUiState,
     hapticFeedbackEnabled: Boolean,
     isWide: Boolean,
+    onSendSmsCode: (phone: String) -> Unit,
+    onLoginWithSmsCode: (phone: String, code: String) -> Unit,
     onLoginWithPassword: (phone: String, password: String) -> Unit,
     onImportManualSession: (accountId: String, token: String, refreshToken: String) -> Unit,
     onRefreshSession: () -> Unit,
@@ -124,6 +129,8 @@ fun CloudRemoteScreen(
         CloudLoginView(
             cloudState = cloudState,
             isWide = isWide,
+            onSendSmsCode = onSendSmsCode,
+            onLoginWithSmsCode = onLoginWithSmsCode,
             onLoginWithPassword = onLoginWithPassword,
             onImportManualSession = onImportManualSession,
             bottomPadding = bottomPadding
@@ -155,12 +162,15 @@ fun CloudRemoteScreen(
 private fun CloudLoginView(
     cloudState: CloudRemoteUiState,
     isWide: Boolean,
+    onSendSmsCode: (String) -> Unit,
+    onLoginWithSmsCode: (String, String) -> Unit,
     onLoginWithPassword: (String, String) -> Unit,
     onImportManualSession: (String, String, String) -> Unit,
     bottomPadding: Dp
 ) {
-    val ext = TcastThemeTokens.colors
+    var loginMode by rememberSaveable { mutableStateOf(0) } // 0 = 短信验证码, 1 = 密码登录
     var phone by rememberSaveable { mutableStateOf("") }
+    var smsCode by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var showPassword by rememberSaveable { mutableStateOf(false) }
     var showManualImport by rememberSaveable { mutableStateOf(false) }
@@ -169,7 +179,9 @@ private fun CloudLoginView(
     var manualRefreshToken by rememberSaveable { mutableStateOf("") }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomPadding + 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -181,15 +193,24 @@ private fun CloudLoginView(
                 ) {
                     Column(modifier = Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         LoginFormCard(
+                            loginMode = loginMode,
+                            onLoginModeChange = { loginMode = it },
                             phone = phone,
                             onPhoneChange = { phone = it },
+                            smsCode = smsCode,
+                            onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6) },
                             password = password,
                             onPasswordChange = { password = it },
                             showPassword = showPassword,
                             onToggleShowPassword = { showPassword = !showPassword },
                             isLoading = cloudState.isLoggingIn,
+                            isSendingSmsCode = cloudState.isSendingSmsCode,
+                            smsCooldownSeconds = cloudState.smsCooldownSeconds,
+                            smsStatusHint = cloudState.smsStatusHint,
                             errorMessage = cloudState.loginError,
-                            onSubmit = { onLoginWithPassword(phone, password) }
+                            onSendSmsCode = { onSendSmsCode(phone) },
+                            onSubmitSms = { onLoginWithSmsCode(phone, smsCode) },
+                            onSubmitPassword = { onLoginWithPassword(phone, password) }
                         )
                         ManualTokenImportCard(
                             expanded = showManualImport,
@@ -212,15 +233,24 @@ private fun CloudLoginView(
         } else {
             item {
                 LoginFormCard(
+                    loginMode = loginMode,
+                    onLoginModeChange = { loginMode = it },
                     phone = phone,
                     onPhoneChange = { phone = it },
+                    smsCode = smsCode,
+                    onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6) },
                     password = password,
                     onPasswordChange = { password = it },
                     showPassword = showPassword,
                     onToggleShowPassword = { showPassword = !showPassword },
                     isLoading = cloudState.isLoggingIn,
+                    isSendingSmsCode = cloudState.isSendingSmsCode,
+                    smsCooldownSeconds = cloudState.smsCooldownSeconds,
+                    smsStatusHint = cloudState.smsStatusHint,
                     errorMessage = cloudState.loginError,
-                    onSubmit = { onLoginWithPassword(phone, password) }
+                    onSendSmsCode = { onSendSmsCode(phone) },
+                    onSubmitSms = { onLoginWithSmsCode(phone, smsCode) },
+                    onSubmitPassword = { onLoginWithPassword(phone, password) }
                 )
             }
             item {
@@ -246,17 +276,35 @@ private fun CloudLoginView(
 
 @Composable
 private fun LoginFormCard(
+    loginMode: Int,
+    onLoginModeChange: (Int) -> Unit,
     phone: String,
     onPhoneChange: (String) -> Unit,
+    smsCode: String,
+    onSmsCodeChange: (String) -> Unit,
     password: String,
     onPasswordChange: (String) -> Unit,
     showPassword: Boolean,
     onToggleShowPassword: () -> Unit,
     isLoading: Boolean,
+    isSendingSmsCode: Boolean,
+    smsCooldownSeconds: Int,
+    smsStatusHint: String?,
     errorMessage: String?,
-    onSubmit: () -> Unit
+    onSendSmsCode: () -> Unit,
+    onSubmitSms: () -> Unit,
+    onSubmitPassword: () -> Unit
 ) {
     val ext = TcastThemeTokens.colors
+    val isSmsMode = loginMode == 0
+    val cleanPhoneDigits = phone.filter { it.isDigit() }
+    val canSendSms = !isSendingSmsCode && !isLoading && smsCooldownSeconds == 0 && cleanPhoneDigits.length == 11
+    val canSubmit = if (isSmsMode) {
+        !isLoading && cleanPhoneDigits.length == 11 && smsCode.length >= 4
+    } else {
+        !isLoading && phone.isNotBlank() && password.isNotBlank()
+    }
+
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         CloudSectionHeader(
             icon = Icons.Rounded.Public,
@@ -266,38 +314,146 @@ private fun LoginFormCard(
         )
         Spacer(Modifier.height(14.dp))
 
+        DsmgrSegmentedControl(
+            options = listOf("短信验证码", "密码登录"),
+            selectedIndex = loginMode,
+            onSelect = onLoginModeChange,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(14.dp))
+
         OutlinedTextField(
             value = phone,
-            onValueChange = onPhoneChange,
-            label = { Text("手机号 / TCL 账号") },
-            placeholder = { Text("例如 13800138000 或邮箱账号") },
+            onValueChange = { value ->
+                if (isSmsMode) {
+                    onPhoneChange(value.filter { it.isDigit() }.take(11))
+                } else {
+                    onPhoneChange(value)
+                }
+            },
+            label = { Text(if (isSmsMode) "中国大陆手机号 (+86)" else "手机号 / TCL 账号") },
+            placeholder = { Text(if (isSmsMode) "请输入 11 位手机号" else "例如 13800138000 或邮箱账号") },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (isSmsMode) KeyboardType.Phone else KeyboardType.Text,
+                imeAction = ImeAction.Next
+            ),
             shape = RoundedCornerShape(TcastRadii.sm),
             modifier = Modifier.fillMaxWidth()
         )
 
         Spacer(Modifier.height(10.dp))
 
-        OutlinedTextField(
-            value = password,
-            onValueChange = onPasswordChange,
-            label = { Text("登录密码") },
-            singleLine = true,
-            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            trailingIcon = {
-                IconButton(onClick = onToggleShowPassword) {
-                    Icon(
-                        imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                        contentDescription = if (showPassword) "隐藏密码" else "显示密码",
-                        tint = ext.textSecondary
+        if (isSmsMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = smsCode,
+                    onValueChange = onSmsCodeChange,
+                    label = { Text("短信验证码") },
+                    placeholder = { Text("6 位数字") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = { if (canSubmit) onSubmitSms() }
+                    ),
+                    shape = RoundedCornerShape(TcastRadii.sm),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = onSendSmsCode,
+                    enabled = canSendSms,
+                    shape = CircleShape,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (canSendSms) ext.primaryBlue else ext.cardBorder
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
+                ) {
+                    if (isSendingSmsCode) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = ext.primaryBlue
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("验证中", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                    } else if (smsCooldownSeconds > 0) {
+                        Text(
+                            text = "${smsCooldownSeconds}s 后重发",
+                            fontSize = 12.sp,
+                            color = ext.textSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    } else {
+                        Text(
+                            text = "获取验证码",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (canSendSms) ext.primaryBlue else ext.textSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            if (!smsStatusHint.isNullOrBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(TcastRadii.xs))
+                        .background(ext.accentCyan.copy(alpha = 0.10f))
+                        .border(1.dp, ext.accentCyan.copy(alpha = 0.30f), RoundedCornerShape(TcastRadii.xs))
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.Info, null, tint = ext.accentCyan, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = smsStatusHint,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = ext.accentCyan
                     )
                 }
-            },
-            shape = RoundedCornerShape(TcastRadii.sm),
-            modifier = Modifier.fillMaxWidth()
-        )
+            }
+        } else {
+            OutlinedTextField(
+                value = password,
+                onValueChange = onPasswordChange,
+                label = { Text("登录密码") },
+                singleLine = true,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = { if (canSubmit) onSubmitPassword() }
+                ),
+                trailingIcon = {
+                    IconButton(onClick = onToggleShowPassword) {
+                        Icon(
+                            imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = if (showPassword) "隐藏密码" else "显示密码",
+                            tint = ext.textSecondary
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(TcastRadii.sm),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
 
         if (!errorMessage.isNullOrBlank()) {
             Spacer(Modifier.height(10.dp))
@@ -324,8 +480,8 @@ private fun LoginFormCard(
         Spacer(Modifier.height(14.dp))
 
         Button(
-            onClick = onSubmit,
-            enabled = !isLoading && phone.isNotBlank() && password.isNotBlank(),
+            onClick = { if (isSmsMode) onSubmitSms() else onSubmitPassword() },
+            enabled = canSubmit,
             shape = CircleShape,
             colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
             contentPadding = PaddingValues(vertical = 12.dp),
@@ -342,13 +498,21 @@ private fun LoginFormCard(
             } else {
                 Icon(Icons.AutoMirrored.Rounded.Login, null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("登录并保存凭证", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (isSmsMode) "验证码登录并保存凭证" else "登录并保存凭证",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
 
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "采用官方鸿鹄账号 RSA + AES-256-CBC 加密通道直连 ch.account.tcl.com，局域网遥控与 APK 推送无需登录。",
+            text = if (isSmsMode) {
+                "发送短信前需通过网易易盾人机验证（${if (PlatformBridge.isDesktop) "将在浏览器打开本地验证页" else "原生弹窗"}），采用官方鸿鹄 RSA + AES-256-CBC 通道直连 ch.account.tcl.com。"
+            } else {
+                "采用官方鸿鹄账号 RSA + AES-256-CBC 加密通道直连 ch.account.tcl.com，局域网遥控与 APK 推送无需登录。"
+            },
             fontSize = 11.sp,
             lineHeight = 16.sp,
             color = ext.textSecondary
