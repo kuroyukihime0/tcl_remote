@@ -125,7 +125,9 @@ data class GitHubReleaseInfo(
     val publishedAt: String,
     val htmlUrl: String,
     val downloadUrl: String,
-    val assetName: String = ""
+    val assetName: String = "",
+    val assetSizeBytes: Long = 0L,
+    val sha256Url: String = ""
 )
 
 sealed interface UpdateCheckState {
@@ -135,6 +137,35 @@ sealed interface UpdateCheckState {
     data class UpdateAvailable(val currentVersion: String, val latest: GitHubReleaseInfo) : UpdateCheckState
     data class NoReleaseYet(val currentVersion: String) : UpdateCheckState
     data class Error(val message: String) : UpdateCheckState
+}
+
+sealed interface AppUpdateDownloadState {
+    data object Idle : AppUpdateDownloadState
+    data class Downloading(
+        val tagName: String,
+        val downloadedBytes: Long,
+        val totalBytes: Long
+    ) : AppUpdateDownloadState {
+        val progress: Float?
+            get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null
+    }
+    data class Verifying(val tagName: String) : AppUpdateDownloadState
+    data class ReadyToInstall(
+        val tagName: String,
+        val filePath: String,
+        val fileSizeBytes: Long,
+        val permissionHint: String? = null
+    ) : AppUpdateDownloadState
+    data class Failed(
+        val tagName: String,
+        val message: String
+    ) : AppUpdateDownloadState
+}
+
+sealed interface UpdateInstallResult {
+    data object Launched : UpdateInstallResult
+    data object PermissionRequired : UpdateInstallResult
+    data class Failed(val message: String) : UpdateInstallResult
 }
 
 data class LanSnapshotPreview(

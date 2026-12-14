@@ -1,5 +1,6 @@
 package com.tcast.cmp
 
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -7,12 +8,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import com.netease.nis.captcha.Captcha
 import com.netease.nis.captcha.CaptchaConfiguration
 import com.netease.nis.captcha.CaptchaListener
@@ -20,6 +23,7 @@ import com.tcast.cmp.platform.AndroidPlatformHooks
 import com.tcast.cmp.platform.JvmTcastCore
 import com.tcast.cmp.protocol.CloudCaptchaCancelledException
 import com.tcast.cmp.protocol.LocalApkItem
+import com.tcast.cmp.protocol.UpdateInstallResult
 import java.io.File
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
@@ -29,20 +33,40 @@ import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
     private var pendingApkCallback: ((LocalApkItem?) -> Unit)? = null
+    private var pendingInstallApkPath: String? = null
+    private var pendingInstallAsyncCallback: ((UpdateInstallResult) -> Unit)? = null
     private var backInterceptor: (() -> Boolean)? = null
     private var registeredPickerAction: (((LocalApkItem?) -> Unit) -> Unit)? = null
+    private var registeredInstallerAction: ((String, ((UpdateInstallResult) -> Unit)?) -> UpdateInstallResult)? = null
     private var registeredCaptchaLauncher: ((String, (Result<String>) -> Unit) -> (() -> Unit))? = null
     private var activeCaptchaFinish: ((Result<String>) -> Unit)? = null
     private var ignoreConfigChangeClose: Boolean = false
 
     companion object {
         private const val MAX_APK_SIZE_BYTES = 512L * 1024L * 1024L
+        private const val UPDATES_CACHE_DIR_NAME = "app_updates"
     }
 
     private val backCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
             backInterceptor?.invoke()
         }
+    }
+
+    private val unknownSourcesPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apkPath = pendingInstallApkPath
+        val asyncCb = pendingInstallAsyncCallback
+        pendingInstallApkPath = null
+        pendingInstallAsyncCallback = null
+        if (apkPath.isNullOrBlank()) return@registerForActivityResult
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            asyncCb?.invoke(UpdateInstallResult.Failed("未授予「安装未知应用」权限，已取消安装"))
+            return@registerForActivityResult
+        }
+        val result = launchSystemApkInstaller(File(apkPath))
+        asyncCb?.invoke(result)
     }
 
     private val openApkLauncher = registerForActivityResult(
@@ -82,13 +106,19 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Clean stale (>2h) cached APK push files only on fresh launch so active pushes are never deleted
+        // Clean stale cached APK push (>2h) and app update (>24h) files only on fresh launch
         if (savedInstanceState == null) {
             thread(name = "TcastCacheCleanup", isDaemon = true) {
                 runCatching {
-                    val cutoff = System.currentTimeMillis() - 2L * 60L * 60L * 1000L
+                    val pushCutoff = System.currentTimeMillis() - 2L * 60L * 60L * 1000L
                     File(cacheDir, "apk_push").listFiles()?.forEach { file ->
-                        if (file.lastModified() < cutoff) {
+                        if (file.lastModified() < pushCutoff) {
+                            file.delete()
+                        }
+                    }
+                    val updateCutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+                    File(cacheDir, UPDATES_CACHE_DIR_NAME).listFiles()?.forEach { file ->
+                        if (file.lastModified() < updateCutoff) {
                             file.delete()
                         }
                     }
@@ -119,6 +149,12 @@ class MainActivity : ComponentActivity() {
         }
         registeredPickerAction = pickerAction
         AndroidPlatformHooks.apkPickerLauncher = pickerAction
+
+        val installerAction: (String, ((UpdateInstallResult) -> Unit)?) -> UpdateInstallResult = { apkPath, onAsyncResult ->
+            installUpdateApk(apkPath, onAsyncResult)
+        }
+        registeredInstallerAction = installerAction
+        AndroidPlatformHooks.apkInstallerLauncher = installerAction
 
         val captchaAction: (String, (Result<String>) -> Unit) -> (() -> Unit) = { captchaId, callback ->
             val completed = AtomicBoolean(false)
@@ -249,6 +285,8 @@ class MainActivity : ComponentActivity() {
         ignoreConfigChangeClose = false
         pendingApkCallback?.invoke(null)
         pendingApkCallback = null
+        pendingInstallApkPath = null
+        pendingInstallAsyncCallback = null
         activeCaptchaFinish?.invoke(Result.failure(CloudCaptchaCancelledException("页面已关闭")))
         activeCaptchaFinish = null
         val ownsCaptchaHook = AndroidPlatformHooks.yidunCaptchaLauncher === registeredCaptchaLauncher
@@ -262,12 +300,170 @@ class MainActivity : ComponentActivity() {
         if (AndroidPlatformHooks.apkPickerLauncher === registeredPickerAction) {
             AndroidPlatformHooks.apkPickerLauncher = null
         }
+        if (AndroidPlatformHooks.apkInstallerLauncher === registeredInstallerAction) {
+            AndroidPlatformHooks.apkInstallerLauncher = null
+        }
         if (AndroidPlatformHooks.hapticViewRef?.get() === window.decorView) {
             AndroidPlatformHooks.hapticViewRef = null
         }
         registeredPickerAction = null
+        registeredInstallerAction = null
         registeredCaptchaLauncher = null
         super.onDestroy()
+    }
+
+    private fun installUpdateApk(
+        apkFilePath: String,
+        onAsyncResult: ((UpdateInstallResult) -> Unit)?
+    ): UpdateInstallResult {
+        if (isFinishing || isDestroyed) {
+            return UpdateInstallResult.Failed("当前界面已关闭，无法调起安装器")
+        }
+        val file = File(apkFilePath)
+        val validationError = validateUpdateApk(file)
+        if (validationError != null) {
+            return UpdateInstallResult.Failed(validationError)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    onAsyncResult?.invoke(UpdateInstallResult.Failed("当前界面已关闭，无法请求安装权限"))
+                    return@runOnUiThread
+                }
+                pendingInstallApkPath = file.absolutePath
+                pendingInstallAsyncCallback = onAsyncResult
+                runCatching {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                    unknownSourcesPermissionLauncher.launch(intent)
+                }.onFailure { err ->
+                    pendingInstallApkPath = null
+                    pendingInstallAsyncCallback = null
+                    onAsyncResult?.invoke(
+                        UpdateInstallResult.Failed("无法打开系统安装权限设置：${err.message ?: err::class.simpleName}")
+                    )
+                }
+            }
+            return UpdateInstallResult.PermissionRequired
+        }
+        return launchSystemApkInstaller(file)
+    }
+
+    private fun validateUpdateApk(file: File): String? {
+        if (!file.exists() || !file.isFile || file.length() <= 0L) {
+            return "更新安装包不存在或已被清理，请重新下载"
+        }
+        val updatesDirCanonical = runCatching { File(cacheDir, UPDATES_CACHE_DIR_NAME).canonicalFile }.getOrNull()
+            ?: return "更新目录不可用"
+        val fileCanonical = runCatching { file.canonicalFile }.getOrNull()
+            ?: return "更新安装包路径无效"
+        if (!fileCanonical.path.startsWith(updatesDirCanonical.path + File.separator)) {
+            return "拒绝安装非应用更新目录内的安装包"
+        }
+        if (!JvmTcastCore.isValidApkFile(fileCanonical)) {
+            return "安装包文件损坏或不是有效的 APK"
+        }
+        val archiveInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageArchiveInfo(
+                    fileCanonical.absolutePath,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageArchiveInfo(fileCanonical.absolutePath, 0)
+            }
+        }.getOrNull() ?: return "无法解析 APK 包信息，文件可能不完整"
+
+        if (archiveInfo.packageName != packageName) {
+            return "安装包包名不匹配（预期 $packageName，实际 ${archiveInfo.packageName}）"
+        }
+
+        val installedCerts = readInstalledSigningDigests()
+        val archiveCerts = readArchiveSigningDigests(fileCanonical.absolutePath)
+        if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() &&
+            installedCerts.none { it in archiveCerts }
+        ) {
+            return "安装包签名与当前已安装版本不一致（例如本地 Debug 测试版无法直接覆盖安装正式 Release 版），请先卸载当前测试版后再安装正式版"
+        }
+        return null
+    }
+
+    private fun launchSystemApkInstaller(file: File): UpdateInstallResult {
+        return runCatching {
+            val contentUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            UpdateInstallResult.Launched
+        }.getOrElse { err ->
+            UpdateInstallResult.Failed("调起系统安装器失败：${err.message ?: err::class.simpleName}")
+        }
+    }
+
+    private fun readInstalledSigningDigests(): Set<String> = runCatching {
+        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(
+                packageName,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+        }
+        extractSigningDigests(pkgInfo)
+    }.getOrDefault(emptySet())
+
+    private fun readArchiveSigningDigests(apkPath: String): Set<String> = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val modern = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageArchiveInfo(
+                    apkPath,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
+            }
+            val digests = extractSigningDigests(modern)
+            if (digests.isNotEmpty()) return@runCatching digests
+        }
+        @Suppress("DEPRECATION")
+        val legacy = packageManager.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+        extractSigningDigests(legacy)
+    }.getOrDefault(emptySet())
+
+    private fun extractSigningDigests(pkgInfo: android.content.pm.PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = pkgInfo.signingInfo
+            val modernSigs = when {
+                signingInfo == null -> null
+                signingInfo.hasMultipleSigners() -> signingInfo.apkContentsSigners
+                else -> signingInfo.signingCertificateHistory
+            }
+            if (!modernSigs.isNullOrEmpty()) modernSigs else {
+                @Suppress("DEPRECATION")
+                pkgInfo.signatures
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        } ?: return emptySet()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return signatures.mapTo(linkedSetOf()) { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }
     }
 
     private fun extractApkMetadata(apkFile: File): Pair<String?, String?> {

@@ -10,6 +10,7 @@ import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
+import com.tcast.cmp.protocol.UpdateInstallResult
 
 data class NetworkInfo(
     val localIp: String?,
@@ -68,6 +69,19 @@ expect object PlatformBridge {
     fun performHaptic(kind: HapticKind = HapticKind.Click)
     fun openUrl(url: String): Boolean
     suspend fun fetchLatestGitHubRelease(repoSlug: String, currentVersion: String): Result<GitHubReleaseInfo?>
+    val supportsInAppUpdate: Boolean
+    suspend fun downloadAppUpdate(
+        downloadUrl: String,
+        fileName: String,
+        expectedSizeBytes: Long = 0L,
+        sha256Url: String = "",
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onVerifying: () -> Unit = {}
+    ): Result<String>
+    fun installAppUpdate(
+        apkFilePath: String,
+        onAsyncResult: ((UpdateInstallResult) -> Unit)? = null
+    ): UpdateInstallResult
 
     // TCL Cloud Account & WAN Remote Control
     fun getClientDeviceId(): String

@@ -29,12 +29,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Radar
@@ -48,6 +50,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -78,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tcast.cmp.AppBuildInfo
 import com.tcast.cmp.platform.PlatformBridge
+import com.tcast.cmp.protocol.AppUpdateDownloadState
 import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.TcastUiState
 import com.tcast.cmp.protocol.ThemeMode
@@ -102,6 +106,9 @@ fun SettingsAboutScreen(
     onForgetRemembered: () -> Unit,
     onOpenDeviceCenter: () -> Unit,
     onCheckUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onInstallDownloadedUpdate: () -> Unit,
     onOpenUrl: (String) -> Unit,
     bottomPadding: Dp
 ) {
@@ -234,7 +241,11 @@ fun SettingsAboutScreen(
                             ) {
                                 GitHubUpdateCard(
                                     updateState = state.updateState,
+                                    updateDownloadState = state.updateDownloadState,
                                     onCheckUpdates = onCheckUpdates,
+                                    onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
+                                    onCancelUpdateDownload = onCancelUpdateDownload,
+                                    onInstallDownloadedUpdate = onInstallDownloadedUpdate,
                                     onOpenUrl = onOpenUrl
                                 )
                             }
@@ -245,7 +256,11 @@ fun SettingsAboutScreen(
                     item {
                         GitHubUpdateCard(
                             updateState = state.updateState,
+                            updateDownloadState = state.updateDownloadState,
                             onCheckUpdates = onCheckUpdates,
+                            onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
+                            onCancelUpdateDownload = onCancelUpdateDownload,
+                            onInstallDownloadedUpdate = onInstallDownloadedUpdate,
                             onOpenUrl = onOpenUrl
                         )
                     }
@@ -561,19 +576,30 @@ private fun BrandHeroCard() {
 @Composable
 private fun GitHubUpdateCard(
     updateState: UpdateCheckState,
+    updateDownloadState: AppUpdateDownloadState,
     onCheckUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onInstallDownloadedUpdate: () -> Unit,
     onOpenUrl: (String) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
     val isChecking = updateState is UpdateCheckState.Checking
+    val isDownloadingOrVerifying = updateDownloadState is AppUpdateDownloadState.Downloading ||
+        updateDownloadState is AppUpdateDownloadState.Verifying
 
-    val (badgeLabel, badgeTint) = when (updateState) {
-        UpdateCheckState.Idle -> "未检查" to ext.textSecondary
-        UpdateCheckState.Checking -> "检查中..." to ext.accentCyan
-        is UpdateCheckState.UpToDate -> "已是最新" to ext.semanticGreen
-        is UpdateCheckState.UpdateAvailable -> "有新版本" to ext.semanticAmber
-        is UpdateCheckState.NoReleaseYet -> "暂无发行版" to ext.textSecondary
-        is UpdateCheckState.Error -> "检查失败" to ext.semanticRed
+    val (badgeLabel, badgeTint) = when {
+        updateDownloadState is AppUpdateDownloadState.Downloading -> "下载中" to ext.primaryBlue
+        updateDownloadState is AppUpdateDownloadState.Verifying -> "校验中" to ext.accentCyan
+        updateDownloadState is AppUpdateDownloadState.ReadyToInstall &&
+            updateState is UpdateCheckState.UpdateAvailable &&
+            updateDownloadState.tagName == updateState.latest.tagName -> "待安装" to ext.semanticGreen
+        updateState is UpdateCheckState.Idle -> "未检查" to ext.textSecondary
+        updateState is UpdateCheckState.Checking -> "检查中..." to ext.accentCyan
+        updateState is UpdateCheckState.UpToDate -> "已是最新" to ext.semanticGreen
+        updateState is UpdateCheckState.UpdateAvailable -> "有新版本" to ext.semanticAmber
+        updateState is UpdateCheckState.NoReleaseYet -> "暂无发行版" to ext.textSecondary
+        else -> "检查失败" to ext.semanticRed
     }
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
@@ -615,7 +641,7 @@ private fun GitHubUpdateCard(
             }
             Button(
                 onClick = onCheckUpdates,
-                enabled = !isChecking,
+                enabled = !isChecking && !isDownloadingOrVerifying,
                 shape = CircleShape,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -651,7 +677,11 @@ private fun GitHubUpdateCard(
                     icon = Icons.Rounded.Info,
                     tint = ext.primaryBlue,
                     title = "从 GitHub Releases 获取更新",
-                    body = "点击「检查更新」比对最新发行版，并自动匹配当前平台安装包（Android APK / macOS DMG / Windows MSI / Linux DEB）。"
+                    body = if (PlatformBridge.supportsInAppUpdate) {
+                        "点击「检查更新」比对最新发行版，发现新版本后支持应用内直接下载 APK、自动校验 SHA-256 并调起系统安装。"
+                    } else {
+                        "点击「检查更新」比对最新发行版，并自动匹配当前平台安装包（Android APK / macOS DMG / Windows MSI / Linux DEB）。"
+                    }
                 )
             }
             UpdateCheckState.Checking -> {
@@ -832,8 +862,9 @@ private fun GitHubUpdateCard(
                     }
 
                     if (rel.assetName.isNotBlank()) {
+                        val sizeSuffix = if (rel.assetSizeBytes > 0L) " (${formatByteSize(rel.assetSizeBytes)})" else ""
                         Text(
-                            text = "匹配安装包：${rel.assetName}",
+                            text = "匹配安装包：${rel.assetName}$sizeSuffix",
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             color = ext.accentCyan,
@@ -842,38 +873,336 @@ private fun GitHubUpdateCard(
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { onOpenUrl(rel.downloadUrl) },
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ext.buttonPrimary,
-                                contentColor = Color.White
-                            ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = if (rel.assetName.isNotBlank()) "下载安装包" else "前往下载",
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
+                    val canInAppInstall = PlatformBridge.supportsInAppUpdate &&
+                        rel.assetName.endsWith(".apk", ignoreCase = true)
+                    val activeDownload = when (updateDownloadState) {
+                        is AppUpdateDownloadState.Downloading ->
+                            if (updateDownloadState.tagName == rel.tagName) updateDownloadState else AppUpdateDownloadState.Idle
+                        is AppUpdateDownloadState.Verifying ->
+                            if (updateDownloadState.tagName == rel.tagName) updateDownloadState else AppUpdateDownloadState.Idle
+                        is AppUpdateDownloadState.ReadyToInstall ->
+                            if (updateDownloadState.tagName == rel.tagName) updateDownloadState else AppUpdateDownloadState.Idle
+                        is AppUpdateDownloadState.Failed ->
+                            if (updateDownloadState.tagName == rel.tagName) updateDownloadState else AppUpdateDownloadState.Idle
+                        AppUpdateDownloadState.Idle -> AppUpdateDownloadState.Idle
+                    }
+
+                    when (activeDownload) {
+                        is AppUpdateDownloadState.Downloading -> {
+                            val pct = activeDownload.progress?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                            val progressLabel = buildString {
+                                append(formatByteSize(activeDownload.downloadedBytes))
+                                if (activeDownload.totalBytes > 0L) {
+                                    append(" / ")
+                                    append(formatByteSize(activeDownload.totalBytes))
+                                }
+                                if (pct != null) {
+                                    append(" · ")
+                                    append("$pct%")
+                                }
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(TcastRadii.xs))
+                                    .background(ext.cardSurface)
+                                    .border(1.dp, ext.primaryBlue.copy(alpha = 0.25f), RoundedCornerShape(TcastRadii.xs))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "正在下载安装包...",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ext.textPrimary
+                                    )
+                                    Text(
+                                        text = progressLabel,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = ext.primaryBlue
+                                    )
+                                }
+                                if (activeDownload.progress != null) {
+                                    LinearProgressIndicator(
+                                        progress = { activeDownload.progress!! },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(CircleShape),
+                                        color = ext.primaryBlue,
+                                        trackColor = ext.primaryBlue.copy(alpha = 0.16f)
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(CircleShape),
+                                        color = ext.primaryBlue,
+                                        trackColor = ext.primaryBlue.copy(alpha = 0.16f)
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onCancelUpdateDownload,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.45f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ext.semanticRed),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Close, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("取消下载", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                                OutlinedButton(
+                                    onClick = { onOpenUrl(rel.htmlUrl) },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.cardBorder),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("详情", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
-                        OutlinedButton(
-                            onClick = { onOpenUrl(rel.htmlUrl) },
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, ext.cardBorder),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("详情", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                        is AppUpdateDownloadState.Verifying -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(TcastRadii.xs))
+                                    .background(ext.cardSurface)
+                                    .border(1.dp, ext.accentCyan.copy(alpha = 0.35f), RoundedCornerShape(TcastRadii.xs))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "正在校验安装包完整性（APK 结构与 SHA-256）...",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = ext.textPrimary
+                                )
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(CircleShape),
+                                    color = ext.accentCyan,
+                                    trackColor = ext.accentCyan.copy(alpha = 0.16f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onCancelUpdateDownload,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.45f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ext.semanticRed),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Close, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("取消", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                                OutlinedButton(
+                                    onClick = { onOpenUrl(rel.htmlUrl) },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.cardBorder),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("详情", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                        is AppUpdateDownloadState.ReadyToInstall -> {
+                            val hint = activeDownload.permissionHint
+                            val bannerTint = if (hint != null) ext.semanticAmber else ext.semanticGreen
+                            val bannerText = hint ?: buildString {
+                                append("安装包已下载并校验通过")
+                                if (activeDownload.fileSizeBytes > 0L) {
+                                    append("（${formatByteSize(activeDownload.fileSizeBytes)}）")
+                                }
+                                append("，可随时调起系统安装器。")
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(TcastRadii.xs))
+                                    .background(bannerTint.copy(alpha = ext.accentBadgeAlpha))
+                                    .border(1.dp, bannerTint.copy(alpha = 0.35f), RoundedCornerShape(TcastRadii.xs))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (hint != null) Icons.Rounded.Info else Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = bannerTint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = bannerText,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = ext.textPrimary
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onInstallDownloadedUpdate,
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ext.buttonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.InstallMobile, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (hint != null) "继续安装" else "立即安装",
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { onOpenUrl(rel.htmlUrl) },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.cardBorder),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("详情", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                        is AppUpdateDownloadState.Failed -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(TcastRadii.xs))
+                                    .background(ext.semanticRed.copy(alpha = ext.accentBadgeAlpha))
+                                    .border(1.dp, ext.semanticRed.copy(alpha = 0.35f), RoundedCornerShape(TcastRadii.xs))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = ext.semanticRed,
+                                    modifier = Modifier
+                                        .padding(top = 1.dp)
+                                        .size(16.dp)
+                                )
+                                Text(
+                                    text = activeDownload.message,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = ext.textPrimary
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onDownloadAndInstallUpdate,
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ext.buttonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("重试下载", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                                OutlinedButton(
+                                    onClick = { onOpenUrl(rel.downloadUrl) },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.cardBorder),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("浏览器", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                        AppUpdateDownloadState.Idle -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        if (canInAppInstall) {
+                                            onDownloadAndInstallUpdate()
+                                        } else {
+                                            onOpenUrl(rel.downloadUrl)
+                                        }
+                                    },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ext.buttonPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (canInAppInstall) Icons.Rounded.InstallMobile else Icons.Rounded.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = when {
+                                            canInAppInstall -> "下载并安装"
+                                            rel.assetName.isNotBlank() -> "下载安装包"
+                                            else -> "前往下载"
+                                        },
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { onOpenUrl(rel.htmlUrl) },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.cardBorder),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("详情", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
                     }
                 }
@@ -1193,5 +1522,19 @@ private fun ChangelogMiniBlock(
                 color = ext.textSecondary
             )
         }
+    }
+}
+
+private fun formatByteSize(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kb = 1024L
+    val mb = 1024L * 1024L
+    return when {
+        bytes >= mb -> {
+            val tenths = (bytes * 10L) / mb
+            "${tenths / 10}.${tenths % 10} MB"
+        }
+        bytes >= kb -> "${bytes / kb} KB"
+        else -> "$bytes B"
     }
 }
