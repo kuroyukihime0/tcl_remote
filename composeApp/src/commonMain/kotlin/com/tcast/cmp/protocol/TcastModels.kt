@@ -96,3 +96,59 @@ data class TerminalLogEntry(
     val summary: String,
     val raw: String = ""
 )
+
+enum class ThemeMode(val label: String) {
+    System("跟随系统"),
+    Light("亮色模式"),
+    Dark("暗黑模式")
+}
+
+data class AppSettings(
+    val themeMode: ThemeMode = ThemeMode.System,
+    val autoScanOnLaunch: Boolean = true,
+    val autoReconnectRemembered: Boolean = true,
+    val customDeviceName: String = ""
+)
+
+data class GitHubReleaseInfo(
+    val tagName: String,
+    val versionName: String,
+    val title: String,
+    val releaseNotes: String,
+    val publishedAt: String,
+    val htmlUrl: String,
+    val downloadUrl: String,
+    val assetName: String = ""
+)
+
+sealed interface UpdateCheckState {
+    data object Idle : UpdateCheckState
+    data object Checking : UpdateCheckState
+    data class UpToDate(val currentVersion: String, val latest: GitHubReleaseInfo) : UpdateCheckState
+    data class UpdateAvailable(val currentVersion: String, val latest: GitHubReleaseInfo) : UpdateCheckState
+    data class NoReleaseYet(val currentVersion: String) : UpdateCheckState
+    data class Error(val message: String) : UpdateCheckState
+}
+
+object VersionComparator {
+    /**
+     * Compares semantic versions like "v1.2.0" and "1.1.0-3".
+     * Returns > 0 if latest > current, 0 if equal, < 0 if latest < current.
+     */
+    fun compare(latest: String, current: String): Int {
+        val lParts = parseNumericParts(latest)
+        val cParts = parseNumericParts(current)
+        val maxLen = maxOf(lParts.size, cParts.size)
+        for (i in 0 until maxLen) {
+            val l = lParts.getOrElse(i) { 0 }
+            val c = cParts.getOrElse(i) { 0 }
+            if (l != c) return l.compareTo(c)
+        }
+        return 0
+    }
+
+    private fun parseNumericParts(version: String): List<Int> {
+        val clean = version.trim().removePrefix("v").removePrefix("V").substringBefore("-")
+        return clean.split(".").map { it.toIntOrNull() ?: 0 }
+    }
+}

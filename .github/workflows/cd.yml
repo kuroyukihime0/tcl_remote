@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - develop
     tags:
       - "v*"
   workflow_dispatch:
@@ -39,9 +40,14 @@ jobs:
       version_code: ${{ steps.meta.outputs.version_code }}
       should_release: ${{ steps.meta.outputs.should_release }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - id: meta
         shell: bash
         run: |
+          BASE_VER=$(grep -E '^app\.version=' gradle.properties | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
+          BASE_VER="${BASE_VER:-1.1.0}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
             SHOULD_RELEASE="true"
@@ -49,7 +55,7 @@ jobs:
             TAG="${{ inputs.release_tag }}"
             SHOULD_RELEASE="true"
           else
-            TAG="v1.0.0-${GITHUB_RUN_NUMBER}"
+            TAG="v${BASE_VER}-${GITHUB_RUN_NUMBER}"
             SHOULD_RELEASE="false"
           fi
           VERSION="${TAG#v}"
@@ -190,6 +196,9 @@ jobs:
     if: needs.resolve-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -203,7 +212,49 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Extract Release Notes from CHANGELOG.md
+        id: changelog
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          ver = os.environ["TARGET_VERSION"].lstrip("v")
+          text = ""
+          if os.path.exists("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  text = f.read()
+          pattern = re.compile(
+              r"^##\s+\[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^##\s+\[|\Z)",
+              re.M | re.S
+          )
+          m = pattern.search(text)
+          if m and m.group(1).strip():
+              with open("release_notes.md", "w", encoding="utf-8") as out:
+                  out.write(m.group(1).strip() + "\n")
+              print("FOUND=true")
+          else:
+              print("FOUND=false")
+          PY
+          if [ -s release_notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            cat release_notes.md
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release (from CHANGELOG)
+        if: steps.changelog.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: TcastDeck ${{ needs.resolve-version.outputs.tag }}
+          body_path: release_notes.md
+          files: release-assets/*
+
+      - name: Create GitHub Release (auto-generated fallback)
+        if: steps.changelog.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve-version.outputs.tag }}

@@ -1,5 +1,6 @@
 package com.tcast.cmp.protocol
 
+import com.tcast.cmp.AppBuildInfo
 import com.tcast.cmp.platform.ApkHttpServer
 import com.tcast.cmp.platform.DiscoverySession
 import com.tcast.cmp.platform.NetworkInfo
@@ -32,6 +33,8 @@ data class TcastUiState(
     val apkServerPort: Int = 0,
     val apkServerRunning: Boolean = false,
     val logs: List<TerminalLogEntry> = emptyList(),
+    val settings: AppSettings = AppSettings(),
+    val updateState: UpdateCheckState = UpdateCheckState.Idle,
     val toastMessage: String? = null
 )
 
@@ -67,19 +70,29 @@ class TcastController {
     init {
         startCommandDrainLoop()
         refreshNetworkInfo()
+        val loadedSettings = PlatformBridge.loadAppSettings()
         val remembered = PlatformBridge.loadRememberedDevice()
+        _uiState.update {
+            it.copy(
+                settings = loadedSettings,
+                rememberedDevice = remembered
+            )
+        }
         if (remembered != null) {
-            _uiState.update { it.copy(rememberedDevice = remembered) }
             appendLog(
                 LogDirection.SYS,
                 "已载入记忆设备：${remembered.name}",
-                "ip=${remembered.ip} mac=${remembered.mac.ifBlank { "-" }}（扫描到后将自动回连）"
+                "ip=${remembered.ip} mac=${remembered.mac.ifBlank { "-" }}（${if (loadedSettings.autoReconnectRemembered) "扫描到后将自动回连" else "已关闭自动回连"}）"
             )
         } else {
             appendLog(LogDirection.SYS, "T-Cast 局域网引擎已就绪（零账号登录依赖）", "UDP:6537 发现 / TCP:6553 控制 / Ktor APK 服务")
         }
-        // Automatically start background LAN discovery on app launch
-        startDiscovery(autoStarted = true)
+        if (loadedSettings.autoScanOnLaunch) {
+            // Automatically start background LAN discovery on app launch
+            startDiscovery(autoStarted = true)
+        } else {
+            appendLog(LogDirection.SYS, "启动自动后台扫描已关闭", "可在设备中心手动扫描或于设置中开启")
+        }
     }
 
     private fun startCommandDrainLoop() {
@@ -195,6 +208,7 @@ class TcastController {
     }
 
     private fun maybeAutoConnect(discovered: TcastDevice) {
+        if (!_uiState.value.settings.autoReconnectRemembered) return
         val remembered = _uiState.value.rememberedDevice ?: return
         if (!matchesRemembered(discovered, remembered)) return
         if (userDisconnectedThisSession) return
@@ -324,7 +338,8 @@ class TcastController {
                     )
 
                     // Mirrors TcastConnectionHandler: send 160>>>><deviceName> after connect
-                    val phoneName = PlatformBridge.getDeviceName()
+                    val phoneName = _uiState.value.settings.customDeviceName.trim()
+                        .ifBlank { PlatformBridge.getDeviceName() }
                     sendRawCommand(
                         rawCommand = TcastCommands.promptPhoneConnected(phoneName),
                         label = "通知电视手机已连接 ($phoneName)"
@@ -605,6 +620,106 @@ class TcastController {
 
     fun clearLogs() {
         _uiState.update { it.copy(logs = emptyList()) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        updateSettings { it.copy(themeMode = mode) }
+    }
+
+    fun setAutoScanOnLaunch(enabled: Boolean) {
+        updateSettings { it.copy(autoScanOnLaunch = enabled) }
+        appendLog(LogDirection.SYS, if (enabled) "已开启启动自动扫描" else "已关闭启动自动扫描")
+    }
+
+    fun setAutoReconnectRemembered(enabled: Boolean) {
+        updateSettings { it.copy(autoReconnectRemembered = enabled) }
+        appendLog(LogDirection.SYS, if (enabled) "已开启记忆设备自动回连" else "已关闭记忆设备自动回连")
+    }
+
+    fun setCustomDeviceName(name: String) {
+        val clean = name.trim()
+        updateSettings { it.copy(customDeviceName = clean) }
+        val effective = clean.ifBlank { PlatformBridge.getDeviceName() }
+        _uiState.update { it.copy(toastMessage = "本机上报名称已更新为：$effective") }
+        appendLog(LogDirection.SYS, "更新本机上报名称", effective)
+    }
+
+    private fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(_uiState.value.settings)
+        PlatformBridge.saveAppSettings(updated)
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun checkForUpdates() {
+        if (_uiState.value.updateState is UpdateCheckState.Checking) return
+        _uiState.update { it.copy(updateState = UpdateCheckState.Checking) }
+        appendLog(
+            LogDirection.SYS,
+            "检查 GitHub Release 更新",
+            "repo=${AppBuildInfo.GITHUB_REPO} current=v${AppBuildInfo.VERSION_NAME}"
+        )
+        scope.launch {
+            val result = PlatformBridge.fetchLatestGitHubRelease(
+                repoSlug = AppBuildInfo.GITHUB_REPO,
+                currentVersion = AppBuildInfo.VERSION_NAME
+            )
+            result.onSuccess { release ->
+                if (release == null) {
+                    _uiState.update {
+                        it.copy(
+                            updateState = UpdateCheckState.NoReleaseYet(AppBuildInfo.VERSION_NAME),
+                            toastMessage = "仓库暂未发布 GitHub Release"
+                        )
+                    }
+                    appendLog(LogDirection.SYS, "检查更新结果：暂无发行版")
+                    return@onSuccess
+                }
+                val cmp = VersionComparator.compare(release.versionName, AppBuildInfo.VERSION_NAME)
+                if (cmp > 0) {
+                    _uiState.update {
+                        it.copy(
+                            updateState = UpdateCheckState.UpdateAvailable(
+                                currentVersion = AppBuildInfo.VERSION_NAME,
+                                latest = release
+                            ),
+                            toastMessage = "发现新版本 ${release.tagName}"
+                        )
+                    }
+                    appendLog(
+                        LogDirection.SYS,
+                        "发现新版本 ${release.tagName}",
+                        "asset=${release.assetName.ifBlank { "Release 页面" }}"
+                    )
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            updateState = UpdateCheckState.UpToDate(
+                                currentVersion = AppBuildInfo.VERSION_NAME,
+                                latest = release
+                            ),
+                            toastMessage = "当前已是最新版本 (v${AppBuildInfo.VERSION_NAME})"
+                        )
+                    }
+                    appendLog(LogDirection.SYS, "当前已是最新版本", "latest=${release.tagName}")
+                }
+            }.onFailure { err ->
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "网络异常，无法访问 GitHub Releases"
+                _uiState.update {
+                    it.copy(
+                        updateState = UpdateCheckState.Error(msg),
+                        toastMessage = "检查更新失败：$msg"
+                    )
+                }
+                appendLog(LogDirection.ERR, "检查更新失败", msg)
+            }
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        val ok = PlatformBridge.openUrl(url)
+        if (!ok) {
+            _uiState.update { it.copy(toastMessage = "无法打开浏览器链接：$url") }
+        }
     }
 
     fun dispose() {

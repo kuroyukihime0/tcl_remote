@@ -1,6 +1,8 @@
 package com.tcast.cmp.platform
 
+import com.tcast.cmp.protocol.AppSettings
 import com.tcast.cmp.protocol.CryptoMode
+import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 
@@ -53,4 +55,8 @@ expect object PlatformBridge {
     fun loadRememberedDevice(): TcastDevice?
     fun saveRememberedDevice(device: TcastDevice)
     fun clearRememberedDevice()
+    fun loadAppSettings(): AppSettings
+    fun saveAppSettings(settings: AppSettings)
+    fun openUrl(url: String): Boolean
+    suspend fun fetchLatestGitHubRelease(repoSlug: String, currentVersion: String): Result<GitHubReleaseInfo?>
 }

@@ -1,20 +1,33 @@
 package com.tcast.cmp.platform
 
+import com.tcast.cmp.protocol.AppSettings
+import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
+import com.tcast.cmp.protocol.ThemeMode
+import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
 import java.net.InetAddress
+import java.net.URI
+import java.util.Locale
 import java.util.Properties
 import javax.swing.SwingUtilities
 
 actual object PlatformBridge {
     actual val isDesktop: Boolean = true
 
+    private val configDir: File by lazy {
+        File(System.getProperty("user.home"), ".tcastdeck").apply { mkdirs() }
+    }
+
     private val storeFile: File by lazy {
-        val dir = File(System.getProperty("user.home"), ".tcastdeck").apply { mkdirs() }
-        File(dir, "remembered_device.properties")
+        File(configDir, "remembered_device.properties")
+    }
+
+    private val settingsFile: File by lazy {
+        File(configDir, "settings.properties")
     }
 
     actual fun getDeviceName(): String {
@@ -103,4 +116,58 @@ actual object PlatformBridge {
             if (storeFile.exists()) storeFile.delete()
         }
     }
+
+    actual fun loadAppSettings(): AppSettings {
+        return runCatching {
+            if (!settingsFile.exists()) return AppSettings()
+            val props = Properties()
+            settingsFile.inputStream().use { props.load(it) }
+            val themeName = props.getProperty("themeMode", ThemeMode.System.name)
+            val themeMode = ThemeMode.entries.firstOrNull { it.name == themeName } ?: ThemeMode.System
+            AppSettings(
+                themeMode = themeMode,
+                autoScanOnLaunch = props.getProperty("autoScanOnLaunch", "true") != "false",
+                autoReconnectRemembered = props.getProperty("autoReconnectRemembered", "true") != "false",
+                customDeviceName = props.getProperty("customDeviceName", "")
+            )
+        }.getOrElse { AppSettings() }
+    }
+
+    actual fun saveAppSettings(settings: AppSettings) {
+        runCatching {
+            val props = Properties().apply {
+                setProperty("themeMode", settings.themeMode.name)
+                setProperty("autoScanOnLaunch", settings.autoScanOnLaunch.toString())
+                setProperty("autoReconnectRemembered", settings.autoReconnectRemembered.toString())
+                setProperty("customDeviceName", settings.customDeviceName)
+            }
+            settingsFile.outputStream().use { props.store(it, "TcastDeck settings") }
+        }
+    }
+
+    actual fun openUrl(url: String): Boolean {
+        return runCatching {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+                Desktop.getDesktop().browse(URI(url))
+                return true
+            }
+            val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+            val cmd = when {
+                os.contains("mac") -> listOf("open", url)
+                os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
+                else -> listOf("xdg-open", url)
+            }
+            ProcessBuilder(cmd).start()
+            true
+        }.getOrDefault(false)
+    }
+
+    actual suspend fun fetchLatestGitHubRelease(
+        repoSlug: String,
+        currentVersion: String
+    ): Result<GitHubReleaseInfo?> = JvmTcastCore.fetchLatestGitHubRelease(
+        repoSlug = repoSlug,
+        currentVersion = currentVersion,
+        isAndroid = false
+    )
 }
