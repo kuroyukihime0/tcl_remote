@@ -9,6 +9,7 @@
 - **电视遥控器**：方向轮盘、触控手势板、音量/主页/返回/菜单/电源、`155` 文字直输、以及 `272 Intent` / `247` / `225` / `280` 快捷指令。
 - **应用推送与管理**：内置 Ktor CIO 本地 HTTP 文件服务器（支持 `PartialContent` 断点续传与 `AutoHeadResponse`），支持本地 APK 真实包名解析与 `223>>INSTALL` 推送安装、下载/安装实时进度回传，以及 `223>>GET` / `OPEN` / `UNINSTALL` 电视应用管理。
 - **深色沉浸协议控制台**：实时收发日志监控、快捷预设指令与原始指令直发。
+- **设置与关于（含 GitHub Release 检查更新）**：支持外观主题模式、自动扫描/回连策略、本机上报名称配置，以及直接比对 GitHub Releases 最新版本并跳转下载对应平台安装包。
 
 ## 本地构建
 
@@ -23,12 +24,20 @@
 ./gradlew :composeApp:packageDistributionForCurrentOS
 ```
 
+## Git Flow 开发规范与 CHANGELOG
+
+本项目采用标准 **Git Flow** 分支管理，每个正式版本均需更新 `gradle.properties` 中的 `app.version` 并在 [CHANGELOG.md](CHANGELOG.md) 中补充对应版本条目：
+
+- `main`：稳定发布分支，每次发布通过 `release/x.y.z` 或 `hotfix/x.y.z` 合并并打 `vx.y.z` 注解标签。
+- `develop`：日常集成分支，新功能从 `develop` 切出 `feature/<name>` 开发完成后合回 `develop`。
+- `release/x.y.z`：发版准备分支，用于锁定 `app.version` 与 `CHANGELOG.md`，完成后同时合入 `main` 与 `develop` 并推送 `vx.y.z` 标签触发正式 Release。
+
 ## GitHub Actions CD
 
 工作流位于 `.github/workflows/cd.yml`：
 
-- 推送到 `main` 分支：自动构建 **Android APK**（Release + Debug）与 **macOS DMG / Linux DEB / Windows MSI**，并上传为 Workflow Artifacts。
-- 推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）或在 Actions 页面手动触发并勾选发布：自动创建 **GitHub Release** 并附带全平台安装包及 `SHA256SUMS.txt`。
+- 推送到 `main` 或 `develop` 分支：自动构建 **Android APK**（Release + Debug）与 **macOS DMG / Linux DEB / Windows MSI**，并上传为 Workflow Artifacts。
+- 推送 `v*` 标签（如 `git tag -a v1.1.0 -m "Release v1.1.0" && git push origin v1.1.0`）或在 Actions 页面手动触发并勾选发布：自动提取 `CHANGELOG.md` 对应版本日志创建 **GitHub Release**，并附带全平台安装包及 `SHA256SUMS.txt`。
 - （可选）如需使用自定义正式签名密钥打包 Android Release APK，可在仓库 `Settings -> Secrets and variables -> Actions` 中配置：
   - `ANDROID_KEYSTORE_BASE64`
   - `ANDROID_KEYSTORE_PASSWORD`

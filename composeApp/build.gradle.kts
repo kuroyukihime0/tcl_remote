@@ -1,5 +1,6 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -7,6 +8,41 @@ plugins {
     alias(libs.plugins.composeMultiplatform)
     alias(libs.plugins.composeCompiler)
     alias(libs.plugins.kotlinSerialization)
+}
+
+val resolvedAppVersion = (findProperty("appVersion") as String?)
+    ?.removePrefix("v")
+    ?.ifBlank { null }
+    ?: (findProperty("app.version") as String?)
+    ?: "1.1.0"
+
+val generatedMetaDir = layout.buildDirectory.dir("generated/tcastMeta/kotlin")
+
+val generateAppBuildInfo by tasks.registering {
+    val outDir = generatedMetaDir
+    val versionValue = resolvedAppVersion
+    inputs.property("appVersion", versionValue)
+    outputs.dir(outDir)
+    doLast {
+        val file = outDir.get().file("com/tcast/cmp/AppBuildInfo.kt").asFile
+        file.parentFile.mkdirs()
+        file.writeText(
+            """
+            package com.tcast.cmp
+
+            object AppBuildInfo {
+                const val VERSION_NAME: String = "$versionValue"
+                const val GITHUB_REPO: String = "kuroyukihime0/tcl_remote"
+                const val GITHUB_REPO_URL: String = "https://github.com/kuroyukihime0/tcl_remote"
+                const val GITHUB_RELEASES_URL: String = "https://github.com/kuroyukihime0/tcl_remote/releases"
+            }
+            """.trimIndent() + "\n"
+        )
+    }
+}
+
+tasks.withType<KotlinCompilationTask<*>>().configureEach {
+    dependsOn(generateAppBuildInfo)
 }
 
 kotlin {
@@ -32,6 +68,7 @@ kotlin {
 
     sourceSets {
         val commonMain by getting {
+            kotlin.srcDir(generatedMetaDir)
             dependencies {
                 implementation(libs.compose.runtime)
                 implementation(libs.compose.foundation)
@@ -77,8 +114,8 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "TcastDeck"
-            val rawVer = (findProperty("appVersion") as String?)?.removePrefix("v")?.substringBefore("-")
-            packageVersion = rawVer?.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) } ?: "1.0.0"
+            val rawVer = resolvedAppVersion.substringBefore("-")
+            packageVersion = rawVer.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) } ?: "1.1.0"
 
             macOS {
                 bundleID = "com.tcast.cmp"

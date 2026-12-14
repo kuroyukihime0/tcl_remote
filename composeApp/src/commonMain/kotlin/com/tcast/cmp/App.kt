@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
@@ -51,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import com.tcast.cmp.protocol.ConnectionState
 import com.tcast.cmp.protocol.TcastController
 import com.tcast.cmp.protocol.TcastUiState
+import com.tcast.cmp.protocol.ThemeMode
 import com.tcast.cmp.theme.DesktopRail
 import com.tcast.cmp.theme.DeviceCenterPill
 import com.tcast.cmp.theme.FloatingBottomDock
@@ -62,6 +64,7 @@ import com.tcast.cmp.theme.TwoLayerSoftTonalShell
 import com.tcast.cmp.ui.AppsScreen
 import com.tcast.cmp.ui.DevicesScreen
 import com.tcast.cmp.ui.RemoteScreen
+import com.tcast.cmp.ui.SettingsAboutScreen
 import com.tcast.cmp.ui.TerminalScreen
 import kotlinx.coroutines.launch
 
@@ -70,11 +73,18 @@ fun App(
     onRegisterBackInterceptor: ((() -> Boolean)?) -> Unit = {}
 ) {
     val systemDark = isSystemInDarkTheme()
-    var darkTheme by remember { mutableStateOf(systemDark) }
     var showDeviceCenter by remember { mutableStateOf(false) }
 
     val controller = remember { TcastController() }
     val state by controller.uiState.collectAsState()
+    val darkTheme = when (state.settings.themeMode) {
+        ThemeMode.System -> systemDark
+        ThemeMode.Light -> false
+        ThemeMode.Dark -> true
+    }
+    val toggleTheme = {
+        controller.setThemeMode(if (darkTheme) ThemeMode.Light else ThemeMode.Dark)
+    }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -110,7 +120,8 @@ fun App(
             listOf(
                 NavTabItem("遥控", Icons.Rounded.SettingsRemote) { TcastThemeTokens.colors.primaryBlue },
                 NavTabItem("应用", Icons.Rounded.Apps) { TcastThemeTokens.colors.accentPurple },
-                NavTabItem("终端", Icons.Rounded.Terminal) { TcastThemeTokens.colors.semanticSky }
+                NavTabItem("终端", Icons.Rounded.Terminal) { TcastThemeTokens.colors.semanticSky },
+                NavTabItem("设置", Icons.Rounded.Settings) { TcastThemeTokens.colors.accentCyan }
             )
         }
 
@@ -146,7 +157,7 @@ fun App(
                             scope.launch { pagerState.scrollToPage(idx) }
                         },
                         isDarkTheme = darkTheme,
-                        onToggleTheme = { darkTheme = !darkTheme },
+                        onToggleTheme = toggleTheme,
                         themeToggleIcon = if (darkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
                         statusBadge = {
                             DeviceCenterPill(
@@ -175,7 +186,7 @@ fun App(
                                 controller = controller,
                                 isWide = true,
                                 darkTheme = darkTheme,
-                                onToggleTheme = { darkTheme = !darkTheme },
+                                onToggleTheme = toggleTheme,
                                 statusLabel = statusLabel,
                                 statusTint = statusTint,
                                 onOpenDeviceCenter = openDeviceCenter,
@@ -196,7 +207,7 @@ fun App(
                             controller = controller,
                             isWide = false,
                             darkTheme = darkTheme,
-                            onToggleTheme = { darkTheme = !darkTheme },
+                            onToggleTheme = toggleTheme,
                             statusLabel = statusLabel,
                             statusTint = statusTint,
                             onOpenDeviceCenter = openDeviceCenter,
@@ -280,7 +291,8 @@ private fun MainTabContent(
     val ext = TcastThemeTokens.colors
     val (title, subtitle) = when (page) {
         0 -> "电视遥控器" to "方向轮盘 · 触控手势 · 快捷 Intent 与文字输入"
-        else -> "应用推送与管理" to "本地 Ktor APK 局域网推送 · 电视端应用控制"
+        1 -> "应用推送与管理" to "本地 Ktor APK 局域网推送 · 电视端应用控制"
+        else -> "设置与关于" to "外观偏好 · 自动发现策略 · GitHub Release 更新检查"
     }
 
     TwoLayerSoftTonalShell(
@@ -322,7 +334,7 @@ private fun MainTabContent(
                 onOpenDeviceCenter = onOpenDeviceCenter,
                 bottomPadding = bottomPadding
             )
-            else -> AppsScreen(
+            1 -> AppsScreen(
                 state = state,
                 isWide = isWide,
                 onPickApk = { controller.pickAndAddLocalApk() },
@@ -330,6 +342,19 @@ private fun MainTabContent(
                 onQueryTvApps = { controller.queryTvApps() },
                 onOpenTvApp = { controller.openTvApp(it) },
                 onUninstallTvApp = { controller.uninstallTvApp(it) },
+                bottomPadding = bottomPadding
+            )
+            else -> SettingsAboutScreen(
+                state = state,
+                isWide = isWide,
+                onSetThemeMode = { controller.setThemeMode(it) },
+                onSetAutoScanOnLaunch = { controller.setAutoScanOnLaunch(it) },
+                onSetAutoReconnectRemembered = { controller.setAutoReconnectRemembered(it) },
+                onSetCustomDeviceName = { controller.setCustomDeviceName(it) },
+                onForgetRemembered = { controller.forgetRememberedDevice() },
+                onOpenDeviceCenter = onOpenDeviceCenter,
+                onCheckUpdates = { controller.checkForUpdates() },
+                onOpenUrl = { controller.openExternalUrl(it) },
                 bottomPadding = bottomPadding
             )
         }
