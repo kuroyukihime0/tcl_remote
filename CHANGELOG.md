@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-14
+
+### Changed
+- **手动检查更新弹出新版本弹窗**：在「关于与更新」点击「检查更新」检测到更高版本时，直接弹出更新内容弹窗展示更新日志与下载安装操作（即使该版本此前被设为忽略启动提醒，手动检查时仍会弹出，并在弹窗内提供一键恢复启动提醒入口）。
+
 ## [1.7.2] - 2026-12-14
 
 ### Added
@@ -170,7 +175,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.2...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.3...develop
+[1.7.3]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.2...v1.7.0
