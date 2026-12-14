@@ -92,9 +92,27 @@ jobs:
         shell: bash
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
-          yes | "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --install "platforms;android-37.1" "build-tools;36.1.0" "platform-tools" >/dev/null
-          yes | "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
+          YES_INPUT="$(printf 'y\n%.0s' {1..100})"
+          accept_licenses() {
+            local mgr="$1"
+            "${mgr}" --sdk_root="${ANDROID_HOME}" --licenses <<< "${YES_INPUT}" >/dev/null || true
+          }
+          install_packages() {
+            local mgr="$1"
+            shift
+            "${mgr}" --sdk_root="${ANDROID_HOME}" --install "$@" <<< "${YES_INPUT}"
+          }
+          accept_licenses "${SDKMANAGER}"
+          if ! install_packages "${SDKMANAGER}" "platforms;android-37.1" "build-tools;36.1.0" "build-tools;37.0.0" "platform-tools"; then
+            echo "Initial sdkmanager install failed; upgrading cmdline-tools;latest and retrying..."
+            install_packages "${SDKMANAGER}" "cmdline-tools;latest" || true
+            NEW_MGR=$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)
+            SDKMANAGER="${NEW_MGR:-$SDKMANAGER}"
+            echo "Using sdkmanager: ${SDKMANAGER}"
+            accept_licenses "${SDKMANAGER}"
+            install_packages "${SDKMANAGER}" "platforms;android-37.1" "build-tools;36.1.0" "build-tools;37.0.0" "platform-tools"
+          fi
+          accept_licenses "${SDKMANAGER}"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

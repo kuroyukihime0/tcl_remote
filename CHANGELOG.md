@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-14
+
+### Fixed
+- **修复 GitHub Actions CD Android SDK 安装失败**：移除 `Setup Android SDK` 步骤中在 `set -eo pipefail` 下触发 `yes: standard output: Broken pipe` 退出的管道写法，改用纯 Bash Here-String 传入许可确认并补充 `build-tools;37.0.0` 及旧版 `cmdline-tools` 自动升级回退。
+- **优化全平台应用图标居中与安全区留白**：将 Android Adaptive Icon 前景与单色图层收缩至严格 `66dp` 安全圆内（最大径向 `30.9dp < 33dp`，水平中心精准对齐 `54.0`），彻底解决 One UI 方形圆角/圆形蒙版裁剪电视卡片左上角及视觉偏移问题，并同步更新 Android 传统 `mipmap`、Desktop `.png`/`.icns`/`.ico` 与应用内 `TcastBrandMark`。
+
 ## [1.6.0] - 2026-12-14
 
 ### Fixed
@@ -122,7 +128,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.1...develop
+[1.6.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.3.0...v1.4.0
