@@ -14,7 +14,7 @@ val resolvedAppVersion = (findProperty("appVersion") as String?)
     ?.removePrefix("v")
     ?.ifBlank { null }
     ?: (findProperty("app.version") as String?)
-    ?: "1.6.1"
+    ?: "1.6.2"
 
 val generatedMetaDir = layout.buildDirectory.dir("generated/tcastMeta/kotlin")
 
@@ -51,11 +51,12 @@ val generateAppBuildInfo by tasks.registering {
                     }
                     currentVer = null
                     currentNotes.clear()
-                } else if (currentVer != null && trimmed.startsWith("- ")) {
-                    val clean = trimmed.removePrefix("- ")
+                } else if (currentVer != null && rawLine.startsWith("- ")) {
+                    val clean = rawLine.removePrefix("- ")
                         .replace("**", "")
                         .replace("`", "")
                         .trim()
+                        .trimEnd('：', ':')
                     if (clean.isNotEmpty() && currentNotes.size < 4) {
                         currentNotes.add(clean)
                     }

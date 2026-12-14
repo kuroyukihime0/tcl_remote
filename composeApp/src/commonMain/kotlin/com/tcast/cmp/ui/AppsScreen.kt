@@ -18,8 +18,11 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Android
@@ -90,6 +93,8 @@ fun AppsScreen(
     var pendingUninstallApp by remember { mutableStateOf<TvAppInfo?>(null) }
     val isConnected = state.connectionState is ConnectionState.Connected
     val columns = if (isWide) 2 else 1
+    val apkGridState = rememberLazyGridState()
+    val tvAppsGridState = rememberLazyGridState()
 
     val filteredTvApps = remember(state.tvApps, tvAppQuery, hideSystemApps) {
         val q = tvAppQuery.trim().lowercase()
@@ -102,6 +107,7 @@ fun AppsScreen(
     }
 
     LazyVerticalGrid(
+        state = if (tabIndex == 0) apkGridState else tvAppsGridState,
         columns = GridCells.Fixed(columns),
         modifier = Modifier
             .fillMaxSize()
@@ -231,33 +237,26 @@ fun AppsScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                AccentIconBadge(icon = Icons.Rounded.Android, tint = ext.semanticGreen)
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = apk.appName.ifBlank { apk.fileName },
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = ext.textPrimary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${apk.packageName} · ${TcastCommands.formatBytesReadable(apk.sizeBytes)}",
-                                        fontSize = 12.sp,
-                                        color = ext.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                            AccentIconBadge(icon = Icons.Rounded.Android, tint = ext.semanticGreen)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = apk.appName.ifBlank { apk.fileName },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ext.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${apk.packageName} · ${TcastCommands.formatBytesReadable(apk.sizeBytes)}",
+                                    fontSize = 12.sp,
+                                    color = ext.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                            StatusPill(apk.status.label, statusTint)
                             if (!isBusyPushing) {
                                 IconButton(
                                     onClick = { onRemoveLocalApk(apk.id) },
@@ -271,6 +270,24 @@ fun AppsScreen(
                                     )
                                 }
                             }
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = apk.fileName,
+                                fontSize = 11.sp,
+                                color = ext.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            StatusPill(apk.status.label, statusTint)
                         }
 
                         if (isBusyPushing) {
@@ -402,42 +419,7 @@ fun AppsScreen(
 
                     if (state.tvApps.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = tvAppQuery,
-                                onValueChange = { tvAppQuery = it },
-                                placeholder = {
-                                    Text(
-                                        text = "搜索应用名或包名",
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Search, null, tint = ext.textSecondary, modifier = Modifier.size(18.dp))
-                                },
-                                trailingIcon = {
-                                    if (tvAppQuery.isNotEmpty()) {
-                                        IconButton(onClick = { tvAppQuery = "" }) {
-                                            Icon(Icons.Rounded.Close, "清空搜索", tint = ext.textSecondary, modifier = Modifier.size(16.dp))
-                                        }
-                                    }
-                                },
-                                singleLine = true,
-                                shape = RoundedCornerShape(TcastRadii.sm),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ext.primaryBlue,
-                                    unfocusedBorderColor = ext.cardBorder,
-                                    focusedTextColor = ext.textPrimary,
-                                    unfocusedTextColor = ext.textPrimary
-                                ),
-                                modifier = Modifier.weight(1f)
-                            )
+                        val filterChip: @Composable () -> Unit = {
                             Surface(
                                 shape = CircleShape,
                                 color = if (hideSystemApps) ext.primaryBlue.copy(alpha = ext.accentBadgeAlpha) else ext.subtleSurface,
@@ -447,17 +429,110 @@ fun AppsScreen(
                                 ),
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .clickable { hideSystemApps = !hideSystemApps }
+                                    .toggleable(
+                                        value = hideSystemApps,
+                                        role = Role.Checkbox,
+                                        onValueChange = { hideSystemApps = it }
+                                    )
                             ) {
                                 Text(
-                                    text = if (hideSystemApps) "仅用户应用" else "隐藏系统",
+                                    text = "仅看用户应用",
                                     fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = if (hideSystemApps) FontWeight.SemiBold else FontWeight.Medium,
                                     color = if (hideSystemApps) ext.primaryBlue else ext.textSecondary,
                                     maxLines = 1,
                                     softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                 )
+                            }
+                        }
+                        if (isWide) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = tvAppQuery,
+                                    onValueChange = { tvAppQuery = it },
+                                    placeholder = {
+                                        Text(
+                                            text = "搜索应用名或包名",
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Search, null, tint = ext.textSecondary, modifier = Modifier.size(18.dp))
+                                    },
+                                    trailingIcon = {
+                                        if (tvAppQuery.isNotEmpty()) {
+                                            IconButton(onClick = { tvAppQuery = "" }) {
+                                                Icon(Icons.Rounded.Close, "清空搜索", tint = ext.textSecondary, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(TcastRadii.sm),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = ext.primaryBlue,
+                                        unfocusedBorderColor = ext.cardBorder,
+                                        focusedTextColor = ext.textPrimary,
+                                        unfocusedTextColor = ext.textPrimary
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                filterChip()
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = tvAppQuery,
+                                    onValueChange = { tvAppQuery = it },
+                                    placeholder = {
+                                        Text(
+                                            text = "搜索应用名或包名",
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Search, null, tint = ext.textSecondary, modifier = Modifier.size(18.dp))
+                                    },
+                                    trailingIcon = {
+                                        if (tvAppQuery.isNotEmpty()) {
+                                            IconButton(onClick = { tvAppQuery = "" }) {
+                                                Icon(Icons.Rounded.Close, "清空搜索", tint = ext.textSecondary, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(TcastRadii.sm),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = ext.primaryBlue,
+                                        unfocusedBorderColor = ext.cardBorder,
+                                        focusedTextColor = ext.textPrimary,
+                                        unfocusedTextColor = ext.textPrimary
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "匹配 ${filteredTvApps.size} / ${state.tvApps.size} 个应用",
+                                        fontSize = 11.sp,
+                                        color = ext.textSecondary
+                                    )
+                                    filterChip()
+                                }
                             }
                         }
                     }

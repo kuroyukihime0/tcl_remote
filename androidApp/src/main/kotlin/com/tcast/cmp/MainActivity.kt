@@ -33,6 +33,11 @@ class MainActivity : ComponentActivity() {
     private var registeredPickerAction: (((LocalApkItem?) -> Unit) -> Unit)? = null
     private var registeredCaptchaLauncher: ((String, (Result<String>) -> Unit) -> (() -> Unit))? = null
     private var activeCaptchaFinish: ((Result<String>) -> Unit)? = null
+    private var ignoreConfigChangeClose: Boolean = false
+
+    companion object {
+        private const val MAX_APK_SIZE_BYTES = 512L * 1024L * 1024L
+    }
 
     private val backCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -66,7 +71,7 @@ class MainActivity : ComponentActivity() {
             val item = JvmTcastCore.buildLocalApkItem(
                 file = cachedFile,
                 packageNameOverride = pkgName,
-                appNameOverride = appLabel ?: displayName.removeSuffix(".apk"),
+                appNameOverride = appLabel ?: displayName.replace(Regex("\\.apk$", RegexOption.IGNORE_CASE), ""),
                 md5Override = md5
             ).copy(fileName = displayName)
             runOnUiThread { callback(item) }
@@ -94,8 +99,23 @@ class MainActivity : ComponentActivity() {
         AndroidPlatformHooks.appContext = applicationContext
         AndroidPlatformHooks.hapticViewRef = WeakReference(window.decorView)
         val pickerAction: ((LocalApkItem?) -> Unit) -> Unit = { callback ->
-            pendingApkCallback = callback
-            openApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    callback(null)
+                    return@runOnUiThread
+                }
+                val previous = pendingApkCallback
+                pendingApkCallback = callback
+                previous?.invoke(null)
+                runCatching {
+                    openApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+                }.onFailure {
+                    if (pendingApkCallback === callback) {
+                        pendingApkCallback = null
+                    }
+                    callback(null)
+                }
+            }
         }
         registeredPickerAction = pickerAction
         AndroidPlatformHooks.apkPickerLauncher = pickerAction
@@ -146,6 +166,10 @@ class MainActivity : ComponentActivity() {
 
                             override fun onClose(closeType: Captcha.CloseType?) {
                                 if (closeType == Captcha.CloseType.TIP_CLOSE) return
+                                if (ignoreConfigChangeClose && closeType == Captcha.CloseType.USER_CLOSE) {
+                                    ignoreConfigChangeClose = false
+                                    return
+                                }
                                 if (!completed.get()) {
                                     if (activeCaptchaFinish === finishRef) activeCaptchaFinish = null
                                     val failure = when (closeType) {
@@ -175,11 +199,15 @@ class MainActivity : ComponentActivity() {
             }
             val cancelHandle: () -> Unit = {
                 runOnUiThread {
-                    if (activeCaptchaFinish === finishRef) {
+                    val isCurrent = activeCaptchaFinish === finishRef
+                    if (isCurrent) {
                         activeCaptchaFinish = null
+                        ignoreConfigChangeClose = false
                     }
                     finishRef(Result.failure(CloudCaptchaCancelledException("已取消人机安全验证")))
-                    runCatching { Captcha.getInstance().dismissAllDialog() }
+                    if (isCurrent) {
+                        runCatching { Captcha.getInstance().dismissAllDialog() }
+                    }
                 }
             }
             cancelHandle
@@ -209,21 +237,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        runCatching { Captcha.getInstance().changeDialogLayout() }
+        if (activeCaptchaFinish != null) {
+            // YiDun changeDialogLayout() dismisses & recreates dialog, firing a spurious USER_CLOSE
+            ignoreConfigChangeClose = true
+            runCatching { Captcha.getInstance().changeDialogLayout() }
+            window.decorView.postDelayed({ ignoreConfigChangeClose = false }, 1500L)
+        }
     }
 
     override fun onDestroy() {
+        ignoreConfigChangeClose = false
+        pendingApkCallback?.invoke(null)
+        pendingApkCallback = null
         activeCaptchaFinish?.invoke(Result.failure(CloudCaptchaCancelledException("页面已关闭")))
         activeCaptchaFinish = null
-        runCatching {
-            Captcha.getInstance().dismissAllDialog()
-            Captcha.getInstance().destroy()
+        val ownsCaptchaHook = AndroidPlatformHooks.yidunCaptchaLauncher === registeredCaptchaLauncher
+        if (ownsCaptchaHook) {
+            runCatching {
+                Captcha.getInstance().dismissAllDialog()
+                Captcha.getInstance().destroy()
+            }
+            AndroidPlatformHooks.yidunCaptchaLauncher = null
         }
         if (AndroidPlatformHooks.apkPickerLauncher === registeredPickerAction) {
             AndroidPlatformHooks.apkPickerLauncher = null
-        }
-        if (AndroidPlatformHooks.yidunCaptchaLauncher === registeredCaptchaLauncher) {
-            AndroidPlatformHooks.yidunCaptchaLauncher = null
         }
         if (AndroidPlatformHooks.hapticViewRef?.get() === window.decorView) {
             AndroidPlatformHooks.hapticViewRef = null
@@ -256,6 +293,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun copyUriToCacheWithMd5(uri: Uri): Triple<File, String, String>? {
+        var uniqueFile: File? = null
         return runCatching {
             val rawName = resolveFileName(uri)
             val sanitizedName = File(rawName).name
@@ -263,31 +301,44 @@ class MainActivity : ComponentActivity() {
                 .ifBlank { "app_${System.currentTimeMillis()}" }
                 .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
             val dir = File(cacheDir, "apk_push").apply { mkdirs() }
-            val uniqueFile = File(dir, "${UUID.randomUUID()}_$sanitizedName")
+            val target = File(dir, "${UUID.randomUUID()}_$sanitizedName")
+            uniqueFile = target
             val digest = MessageDigest.getInstance("MD5")
+            var totalBytes = 0L
             contentResolver.openInputStream(uri)?.use { input ->
-                uniqueFile.outputStream().use { output ->
+                target.outputStream().use { output ->
                     val buf = ByteArray(16 * 1024)
                     while (true) {
                         val read = input.read(buf)
                         if (read <= 0) break
+                        totalBytes += read
+                        if (totalBytes > MAX_APK_SIZE_BYTES) {
+                            error("APK 文件超过 512MB 限制")
+                        }
                         output.write(buf, 0, read)
                         digest.update(buf, 0, read)
                     }
                 }
-            } ?: return null
+            } ?: run {
+                runCatching { target.delete() }
+                return null
+            }
             val md5Hex = digest.digest().joinToString("") { "%02x".format(it) }
-            Triple(uniqueFile, md5Hex, sanitizedName)
+            Triple(target, md5Hex, sanitizedName)
+        }.onFailure {
+            runCatching { uniqueFile?.delete() }
         }.getOrNull()
     }
 
     private fun resolveFileName(uri: Uri): String {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    val name = cursor.getString(idx)
-                    if (!name.isNullOrBlank()) return name
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
                 }
             }
         }
