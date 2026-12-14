@@ -81,6 +81,7 @@ fun DevicesScreen(
     onForgetRemembered: () -> Unit,
     onManualConnect: (ip: String, name: String) -> Unit,
     onRemoveManualDevice: (ip: String) -> Unit = {},
+    onBindCurrentLanDevice: () -> Unit = {},
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
@@ -440,6 +441,10 @@ fun DevicesScreen(
         // Active Connection Banner
         if (state.connectionState is ConnectionState.Connected) {
             val connected = state.connectionState
+            val tvDeviceId = connected.handshake.tvDeviceId.trim()
+            val isBoundToCloud = tvDeviceId.isNotEmpty() && state.cloud.isLoggedIn &&
+                state.cloud.familyInfo?.devices.orEmpty().any { it.deviceId.equals(tvDeviceId, ignoreCase = true) }
+            val canBindToCloud = tvDeviceId.isNotEmpty() && state.cloud.isLoggedIn && !isBoundToCloud
             item(span = { GridItemSpan(columns) }) {
                 SoftCard(radius = TcastRadii.lg) {
                     Row(
@@ -467,33 +472,89 @@ fun DevicesScreen(
                                 lineHeight = 16.sp,
                                 color = ext.textSecondary
                             )
+                            if (tvDeviceId.isNotEmpty()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = buildString {
+                                        append("云端 ID: $tvDeviceId")
+                                        if (connected.handshake.clientType.isNotBlank()) {
+                                            append(" · ${connected.handshake.clientType}")
+                                        }
+                                    },
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = ext.accentCyan,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                         if (isWide) {
-                            OutlinedButton(
-                                onClick = onDisconnect,
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.45f))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Rounded.LinkOff, null, tint = ext.semanticRed, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("断开连接", color = ext.semanticRed, fontWeight = FontWeight.SemiBold)
+                                if (isBoundToCloud) {
+                                    StatusPill("已绑定远控", ext.semanticGreen)
+                                } else if (canBindToCloud) {
+                                    OutlinedButton(
+                                        onClick = onBindCurrentLanDevice,
+                                        enabled = !state.cloud.isOperating,
+                                        shape = CircleShape,
+                                        border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.55f))
+                                    ) {
+                                        Icon(Icons.Rounded.AddLink, null, tint = ext.primaryBlue, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("绑定账号", color = ext.primaryBlue, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onDisconnect,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.45f))
+                                ) {
+                                    Icon(Icons.Rounded.LinkOff, null, tint = ext.semanticRed, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("断开连接", color = ext.semanticRed, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                }
                             }
                         } else {
-                            StatusPill("已连接", ext.semanticGreen)
+                            StatusPill(
+                                label = if (isBoundToCloud) "已绑定远控" else "已连接",
+                                tint = ext.semanticGreen
+                            )
                         }
                     }
 
                     if (!isWide) {
                         Spacer(Modifier.height(12.dp))
-                        OutlinedButton(
-                            onClick = onDisconnect,
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.45f)),
-                            modifier = Modifier.fillMaxWidth()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Rounded.LinkOff, null, tint = ext.semanticRed, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("断开连接", color = ext.semanticRed, fontWeight = FontWeight.SemiBold)
+                            if (canBindToCloud) {
+                                OutlinedButton(
+                                    onClick = onBindCurrentLanDevice,
+                                    enabled = !state.cloud.isOperating,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.55f)),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.AddLink, null, tint = ext.primaryBlue, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("绑定账号", color = ext.primaryBlue, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onDisconnect,
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.45f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.LinkOff, null, tint = ext.semanticRed, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("断开连接", color = ext.semanticRed, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }

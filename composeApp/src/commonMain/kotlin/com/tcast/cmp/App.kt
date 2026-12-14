@@ -846,6 +846,7 @@ private fun MainTabContent(
             )
             1 -> CloudRemoteScreen(
                 cloudState = state.cloud,
+                connectedLanDevice = state.connectionState as? ConnectionState.Connected,
                 hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
                 isWide = isWide,
                 onSendSmsCode = { phone -> controller.cloudSendSmsVerifyCode(phone) },
@@ -861,6 +862,7 @@ private fun MainTabContent(
                 onCaptureSnapshot = { controller.cloudCaptureSnapshot() },
                 onRemotePowerOff = { controller.cloudRemotePowerOff() },
                 onRemotePlayUrl = { controller.cloudRemotePlayUrl(it) },
+                onBindCurrentLanDevice = { controller.cloudBindCurrentLanDevice() },
                 onBindTvDevice = { controller.cloudBindTvDevice(it) },
                 onRemoveTvDevice = { controller.cloudRemoveTvDevice(it) },
                 onAcceptInvite = { controller.cloudAcceptInvite(it) },
@@ -952,6 +954,7 @@ private fun DeviceCenterPage(
                 onForgetRemembered = { controller.forgetRememberedDevice() },
                 onManualConnect = { ip, name -> controller.addManualDeviceAndConnect(ip, name) },
                 onRemoveManualDevice = { controller.removeManualDevice(it) },
+                onBindCurrentLanDevice = { controller.cloudBindCurrentLanDevice() },
                 bottomPadding = 16.dp
             )
         }
