@@ -12,19 +12,25 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import com.netease.nis.captcha.Captcha
+import com.netease.nis.captcha.CaptchaConfiguration
+import com.netease.nis.captcha.CaptchaListener
 import com.tcast.cmp.platform.AndroidPlatformHooks
 import com.tcast.cmp.platform.JvmTcastCore
+import com.tcast.cmp.protocol.CloudCaptchaCancelledException
 import com.tcast.cmp.protocol.LocalApkItem
 import java.io.File
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
     private var pendingApkCallback: ((LocalApkItem?) -> Unit)? = null
     private var backInterceptor: (() -> Boolean)? = null
     private var registeredPickerAction: (((LocalApkItem?) -> Unit) -> Unit)? = null
+    private var registeredCaptchaLauncher: ((String, (Result<String>) -> Unit) -> Unit)? = null
 
     private val backCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -85,6 +91,67 @@ class MainActivity : ComponentActivity() {
         registeredPickerAction = pickerAction
         AndroidPlatformHooks.apkPickerLauncher = pickerAction
 
+        val captchaAction: (String, (Result<String>) -> Unit) -> Unit = { captchaId, callback ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    callback(Result.failure(IllegalStateException("页面已关闭，无法启动人机验证")))
+                    return@runOnUiThread
+                }
+                val completed = AtomicBoolean(false)
+                fun finish(result: Result<String>) {
+                    if (completed.compareAndSet(false, true)) {
+                        callback(result)
+                    }
+                }
+                runCatching {
+                    val config = CaptchaConfiguration.Builder()
+                        .captchaId(captchaId)
+                        .listener(object : CaptchaListener {
+                            override fun onCaptchaShow() = Unit
+
+                            override fun onValidate(
+                                result: String?,
+                                validate: String?,
+                                msg: String?,
+                                captchaType: String?,
+                                errorValidate: String?
+                            ) {
+                                val token = validate?.trim().orEmpty()
+                                if (token.isNotEmpty()) {
+                                    finish(Result.success(token))
+                                }
+                            }
+
+                            override fun onError(code: Int, msg: String?) {
+                                val detail = msg?.trim().orEmpty().ifBlank { "错误码 $code" }
+                                finish(Result.failure(IllegalStateException("易盾人机验证失败：$detail")))
+                            }
+
+                            override fun onClose(closeType: Captcha.CloseType?) {
+                                if (closeType == Captcha.CloseType.USER_CLOSE ||
+                                    closeType == Captcha.CloseType.TIP_CLOSE_USER ||
+                                    closeType == Captcha.CloseType.VALIDATE_QUICK_CLOSE
+                                ) {
+                                    finish(Result.failure(CloudCaptchaCancelledException("已取消人机安全验证")))
+                                }
+                            }
+                        })
+                        .build(this@MainActivity)
+                    val captcha = Captcha.getInstance()
+                    captcha.init(config)
+                    captcha.validate()
+                }.onFailure { err ->
+                    finish(
+                        Result.failure(
+                            IllegalStateException("启动易盾人机验证失败：${err.message ?: err::class.simpleName}", err)
+                        )
+                    )
+                }
+            }
+        }
+        registeredCaptchaLauncher = captchaAction
+        AndroidPlatformHooks.yidunCaptchaLauncher = captchaAction
+
         onBackPressedDispatcher.addCallback(this, backCallback)
 
         setContent {
@@ -109,10 +176,14 @@ class MainActivity : ComponentActivity() {
         if (AndroidPlatformHooks.apkPickerLauncher === registeredPickerAction) {
             AndroidPlatformHooks.apkPickerLauncher = null
         }
+        if (AndroidPlatformHooks.yidunCaptchaLauncher === registeredCaptchaLauncher) {
+            AndroidPlatformHooks.yidunCaptchaLauncher = null
+        }
         if (AndroidPlatformHooks.hapticViewRef?.get() === window.decorView) {
             AndroidPlatformHooks.hapticViewRef = null
         }
         registeredPickerAction = null
+        registeredCaptchaLauncher = null
         super.onDestroy()
     }
 

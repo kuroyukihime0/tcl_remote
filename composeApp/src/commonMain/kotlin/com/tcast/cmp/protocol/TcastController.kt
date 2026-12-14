@@ -73,6 +73,7 @@ class TcastController {
     private var heartbeatJob: Job? = null
     private var tvAppsTimeoutJob: Job? = null
     private var snapshotJob: Job? = null
+    private var smsCooldownJob: Job? = null
 
     private var logCounter = 0L
     private var toastCounter = 0L
@@ -937,6 +938,155 @@ class TcastController {
         return job
     }
 
+    fun cloudSendSmsVerifyCode(phone: String) {
+        val currentCloud = _uiState.value.cloud
+        if (currentCloud.isSendingSmsCode || currentCloud.smsCooldownSeconds > 0 || currentCloud.isLoggingIn) return
+        val cleanPhone = phone.filter { it.isDigit() }
+        if (!Regex("^1\\d{10}$").matches(cleanPhone)) {
+            _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入有效的 11 位中国大陆手机号")) }
+            return
+        }
+        val epoch = cloudSessionEpoch
+        val waitingHint = if (PlatformBridge.isDesktop) {
+            "已在系统浏览器打开网易易盾人机验证，请完成滑块后自动发送短信..."
+        } else {
+            "正在启动网易易盾安全滑块验证..."
+        }
+        _uiState.update {
+            it.copy(
+                cloud = it.cloud.copy(
+                    isSendingSmsCode = true,
+                    loginError = null,
+                    smsStatusHint = waitingHint
+                )
+            )
+        }
+        appendLog(LogDirection.SYS, "请求发送 TCL 短信验证码", "phone=${maskPhone(cleanPhone)}")
+        launchCloudJob {
+            val captchaRes = PlatformBridge.requestYiDunCaptcha(TCL_YIDUN_CAPTCHA_ID_CN)
+            if (epoch != cloudSessionEpoch) return@launchCloudJob
+            val validateToken = captchaRes.getOrElse { err ->
+                if (err is CloudCaptchaCancelledException) {
+                    _uiState.update {
+                        it.copy(
+                            cloud = it.cloud.copy(
+                                isSendingSmsCode = false,
+                                smsStatusHint = null
+                            )
+                        )
+                    }
+                    emitToast("已取消人机安全验证")
+                    appendLog(LogDirection.SYS, "用户取消了易盾人机验证")
+                } else {
+                    val msg = err.message ?: "易盾安全验证失败"
+                    _uiState.update {
+                        it.copy(
+                            cloud = it.cloud.copy(
+                                isSendingSmsCode = false,
+                                smsStatusHint = null,
+                                loginError = msg
+                            )
+                        )
+                    }
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "易盾人机验证失败", msg)
+                }
+                return@launchCloudJob
+            }
+
+            _uiState.update {
+                it.copy(cloud = it.cloud.copy(smsStatusHint = "人机验证通过，正在发送短信验证码..."))
+            }
+            val sendRes = PlatformBridge.cloudSendSmsVerifyCode(cleanPhone, validateToken)
+            if (epoch != cloudSessionEpoch) return@launchCloudJob
+            sendRes.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(
+                            isSendingSmsCode = false,
+                            loginError = null,
+                            smsStatusHint = "短信验证码已发送至 ${maskPhone(cleanPhone)}，请注意查收"
+                        )
+                    )
+                }
+                emitToast("短信验证码已发送")
+                appendLog(LogDirection.RX, "TCL 短信验证码发送成功", "phone=${maskPhone(cleanPhone)}")
+                startSmsCooldown(epoch)
+            }.onFailure { err ->
+                val msg = err.message ?: "发送短信验证码失败"
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(
+                            isSendingSmsCode = false,
+                            smsStatusHint = null,
+                            loginError = msg
+                        )
+                    )
+                }
+                emitToast("发送失败：$msg")
+                appendLog(LogDirection.ERR, "TCL 短信验证码发送失败", msg)
+            }
+        }
+    }
+
+    private fun startSmsCooldown(expectedEpoch: Long) {
+        smsCooldownJob?.cancel()
+        smsCooldownJob = scope.launch {
+            for (sec in 60 downTo 1) {
+                if (expectedEpoch != cloudSessionEpoch || _uiState.value.cloud.isLoggedIn) break
+                _uiState.update { it.copy(cloud = it.cloud.copy(smsCooldownSeconds = sec)) }
+                delay(1_000L)
+            }
+            if (expectedEpoch == cloudSessionEpoch) {
+                _uiState.update { it.copy(cloud = it.cloud.copy(smsCooldownSeconds = 0)) }
+            }
+        }
+    }
+
+    fun cloudLoginWithSmsCode(phone: String, code: String) {
+        if (_uiState.value.cloud.isLoggingIn) return
+        val cleanPhone = phone.filter { it.isDigit() }
+        val cleanCode = code.filter { it.isDigit() }
+        if (!Regex("^1\\d{10}$").matches(cleanPhone)) {
+            _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入有效的 11 位中国大陆手机号")) }
+            return
+        }
+        if (cleanCode.length !in 4..8) {
+            _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入短信验证码（通常为 6 位数字）")) }
+            return
+        }
+        val epoch = ++cloudSessionEpoch
+        smsCooldownJob?.cancel()
+        smsCooldownJob = null
+        _uiState.update {
+            it.copy(cloud = it.cloud.copy(isLoggingIn = true, loginError = null))
+        }
+        appendLog(LogDirection.TX, "TCL 鸿鹄短信验证码登录", "phone=${maskPhone(cleanPhone)}")
+        launchCloudJob {
+            val res = PlatformBridge.cloudLoginWithSmsCode(cleanPhone, cleanCode)
+            if (epoch != cloudSessionEpoch) return@launchCloudJob
+            res.onSuccess { session ->
+                PlatformBridge.saveCloudSession(session)
+                _uiState.update { it.copy(cloud = CloudRemoteUiState(session = session)) }
+                emitToast("登录成功：${session.displayName}")
+                appendLog(
+                    LogDirection.RX,
+                    "TCL 短信验证码登录成功并已保存凭证",
+                    "accountId=${session.accountId} nickname=${session.nickname.ifBlank { "-" }}"
+                )
+                launchCloudJob {
+                    PlatformBridge.cloudReportEquipment(session)
+                }
+                cloudRefreshFamilyInfo(silent = false)
+            }.onFailure { err ->
+                val msg = err.message ?: "验证码登录失败，请检查短信验证码"
+                _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false, loginError = msg)) }
+                emitToast("登录失败：$msg")
+                appendLog(LogDirection.ERR, "TCL 短信验证码登录失败", msg)
+            }
+        }
+    }
+
     fun cloudLoginWithPassword(phone: String, password: String) {
         if (_uiState.value.cloud.isLoggingIn) return
         val cleanPhone = phone.trim()
@@ -1044,6 +1194,8 @@ class TcastController {
         cloudSessionEpoch++
         snapshotJob?.cancel()
         snapshotJob = null
+        smsCooldownJob?.cancel()
+        smsCooldownJob = null
         scope.launch {
             cloudJobsMutex.withLock {
                 activeCloudJobs.forEach { it.cancel() }
@@ -1491,6 +1643,7 @@ class TcastController {
         cloudSessionEpoch++
         connectJob?.cancel()
         snapshotJob?.cancel()
+        smsCooldownJob?.cancel()
         tvAppsTimeoutJob?.cancel()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)
