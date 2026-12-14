@@ -97,6 +97,12 @@ data class TerminalLogEntry(
     val raw: String = ""
 )
 
+enum class HapticKind {
+    Light,
+    Click,
+    Strong
+}
+
 enum class ThemeMode(val label: String) {
     System("跟随系统"),
     Light("亮色模式"),
@@ -107,6 +113,7 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.System,
     val autoScanOnLaunch: Boolean = true,
     val autoReconnectRemembered: Boolean = true,
+    val hapticFeedbackEnabled: Boolean = true,
     val customDeviceName: String = ""
 )
 

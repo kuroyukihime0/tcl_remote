@@ -6,6 +6,7 @@ import com.tcast.cmp.protocol.CloudFamilyInfo
 import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.CryptoMode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
+import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
@@ -62,6 +63,7 @@ expect object PlatformBridge {
     fun clearRememberedDevice()
     fun loadAppSettings(): AppSettings
     fun saveAppSettings(settings: AppSettings)
+    fun performHaptic(kind: HapticKind = HapticKind.Click)
     fun openUrl(url: String): Boolean
     suspend fun fetchLatestGitHubRelease(repoSlug: String, currentVersion: String): Result<GitHubReleaseInfo?>
 
