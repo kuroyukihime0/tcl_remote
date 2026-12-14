@@ -3,6 +3,7 @@ package com.tcast.cmp.platform
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.hardware.ConsumerIrManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -25,6 +26,8 @@ import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.LocalApkItem
+import com.tcast.cmp.protocol.QuickShortcut
+import com.tcast.cmp.protocol.RemoteKey
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
@@ -350,6 +353,112 @@ actual object PlatformBridge {
             }
         }
     }
+
+    @Volatile
+    private var cachedIrManager: ConsumerIrManager? = null
+    @Volatile
+    private var irResolved: Boolean = false
+    @Volatile
+    private var deviceHasIrEmitter: Boolean = false
+
+    private fun resolveIrManager(): ConsumerIrManager? {
+        if (!irResolved) {
+            val ctx = AndroidPlatformHooks.appContext ?: return null
+            val mgr = runCatching {
+                ctx.getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
+            }.getOrNull()
+            cachedIrManager = mgr
+            deviceHasIrEmitter = runCatching { mgr?.hasIrEmitter() == true }.getOrDefault(false)
+            irResolved = true
+        }
+        return cachedIrManager
+    }
+
+    actual val hasIrEmitter: Boolean
+        get() {
+            resolveIrManager()
+            return deviceHasIrEmitter
+        }
+
+    actual fun sendIrKey(key: RemoteKey): Boolean {
+        val code = when (key) {
+            RemoteKey.Power -> 213
+            RemoteKey.Home -> 247
+            RemoteKey.Back -> 249
+            RemoteKey.VolumeUp -> 208
+            RemoteKey.VolumeDown -> 209
+            RemoteKey.Left -> 169
+            RemoteKey.Right -> 168
+            RemoteKey.Down -> 167
+            RemoteKey.Up -> 166
+            RemoteKey.Ok -> 11
+            RemoteKey.Menu -> 98
+        }
+        return transmitTclRcaIr(code)
+    }
+
+    actual fun sendIrShortcut(shortcut: QuickShortcut): Boolean {
+        val code = when (shortcut) {
+            QuickShortcut.SignalSource -> 92
+            QuickShortcut.SystemSettings -> 48
+            else -> return false
+        }
+        return transmitTclRcaIr(code)
+    }
+
+    /**
+     * Exact match with official PlatformIRManager + RcaPattern:
+     * 38kHz carrier, TCL userCode = 0, RCA pulse encoding.
+     */
+    private fun transmitTclRcaIr(keyCode: Int): Boolean {
+        val mgr = resolveIrManager() ?: return false
+        if (!deviceHasIrEmitter) return false
+        val pattern = buildTclRcaPattern(userCode = 0, keyCode = keyCode)
+        return runCatching {
+            mgr.transmit(38_000, pattern)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun buildTclRcaPattern(userCode: Int, keyCode: Int): IntArray {
+        val userBin = toFixedFourthBinary(userCode)
+        val userInvBin = toFixedFourthBinary(userCode.inv())
+        val keyBin = toFixedEightBinary(keyCode)
+        val keyInvBin = toFixedEightBinary(keyCode.inv())
+
+        val pulses = ArrayList<Int>(52)
+        pulses.add(4000)
+        pulses.add(4000)
+        fun appendBits(bits: String) {
+            for (ch in bits) {
+                pulses.add(500)
+                pulses.add(if (ch == '0') 1000 else 2000)
+            }
+        }
+        appendBits(userInvBin)
+        appendBits(keyInvBin)
+        appendBits(userBin)
+        appendBits(keyBin)
+        pulses.add(8000)
+        pulses.add(500)
+        return pulses.toIntArray()
+    }
+
+    private fun toFixedFourthBinary(num: Int): String {
+        val bin = Integer.toBinaryString(num)
+        return if (bin.length >= 4) bin.substring(0, 4) else bin.padStart(4, '0')
+    }
+
+    private fun toFixedEightBinary(num: Int): String {
+        val bin = Integer.toBinaryString(num)
+        return if (bin.length >= 8) bin.substring(bin.length - 8) else bin.padStart(8, '0')
+    }
+
+    actual suspend fun sendWakeOnLan(
+        macAddress: String,
+        targetIp: String?,
+        broadcastIp: String?
+    ): Result<Unit> = JvmTcastCore.sendWakeOnLan(macAddress, targetIp, broadcastIp)
 
     actual fun openUrl(url: String): Boolean {
         val ctx = AndroidPlatformHooks.appContext ?: return false

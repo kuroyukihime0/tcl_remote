@@ -20,6 +20,7 @@ data class TvHandshakeInfo(
     val softwareVersion: String = "",
     val dnum: String = "",
     val mac: String = "",
+    val activeMac: String = "",
     val tvType: String = "",
     val snCode: String = "",
     val tvDeviceId: String = "",

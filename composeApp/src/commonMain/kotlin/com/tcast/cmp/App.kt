@@ -847,6 +847,7 @@ private fun MainTabContent(
                 onSendKey = { controller.sendRemoteKey(it) },
                 onSendShortcut = { controller.sendShortcut(it) },
                 onSendText = { controller.sendTextInput(it) },
+                onWakeTv = { controller.wakeUpTv() },
                 onOpenDeviceCenter = onOpenDeviceCenter,
                 onTouchpadModeChanged = onRemoteTouchpadModeChanged,
                 bottomPadding = bottomPadding
@@ -962,6 +963,7 @@ private fun DeviceCenterPage(
                 onManualConnect = { ip, name -> controller.addManualDeviceAndConnect(ip, name) },
                 onRemoveManualDevice = { controller.removeManualDevice(it) },
                 onBindCurrentLanDevice = { controller.cloudBindCurrentLanDevice() },
+                onWakeTv = { controller.wakeUpTv(it) },
                 bottomPadding = 16.dp
             )
         }

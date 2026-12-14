@@ -131,6 +131,7 @@ object TcastCommands {
                 softwareVersion = args.getOrNull(2)?.trim().orEmpty(),
                 dnum = args.getOrNull(3)?.trim().orEmpty(),
                 mac = args.getOrNull(4)?.trim().orEmpty(),
+                activeMac = args.getOrNull(15)?.trim().orEmpty(),
                 tvType = args.getOrNull(7)?.trim().orEmpty(),
                 snCode = args.getOrNull(11)?.trim().orEmpty(),
                 tvDeviceId = args.getOrNull(16)?.trim().orEmpty(),

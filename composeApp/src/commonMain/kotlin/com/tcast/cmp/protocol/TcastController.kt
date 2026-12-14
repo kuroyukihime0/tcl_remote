@@ -48,6 +48,8 @@ data class TcastUiState(
     val updateState: UpdateCheckState = UpdateCheckState.Idle,
     val updateDownloadState: AppUpdateDownloadState = AppUpdateDownloadState.Idle,
     val updatePromptRelease: GitHubReleaseInfo? = null,
+    val hasIrEmitter: Boolean = false,
+    val isWakingTv: Boolean = false,
     val cloud: CloudRemoteUiState = CloudRemoteUiState(),
     val lanSnapshotPreview: LanSnapshotPreview? = null,
     val toastEvent: ToastEvent? = null
@@ -84,6 +86,8 @@ class TcastController {
     private var smsCooldownJob: Job? = null
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var wakeTvJob: Job? = null
+    private val irMutex = Mutex()
     private val apkPushJobsMutex = Mutex()
     private val apkPushTimeoutJobs = mutableMapOf<String, Job>()
 
@@ -138,10 +142,12 @@ class TcastController {
         val loadedSettings = PlatformBridge.loadAppSettings()
         val remembered = PlatformBridge.loadRememberedDevice()
         val savedCloudSession = PlatformBridge.loadCloudSession()
+        val irSupported = PlatformBridge.hasIrEmitter
         _uiState.update {
             it.copy(
                 settings = loadedSettings,
                 rememberedDevice = remembered,
+                hasIrEmitter = irSupported,
                 cloud = it.cloud.copy(session = savedCloudSession)
             )
         }
@@ -551,8 +557,9 @@ class TcastController {
                         negotiatedCryptoMode = handshake.cryptoMode
                         session.setCryptoMode(handshake.cryptoMode)
                         autoReconnectFailures = 0
-                        val effectiveDevice = if (device.mac.isBlank() && handshake.info.mac.isNotBlank()) {
-                            device.copy(mac = handshake.info.mac)
+                        val bestMac = handshake.info.activeMac.ifBlank { handshake.info.mac }.ifBlank { device.mac }
+                        val effectiveDevice = if (bestMac.isNotBlank() && bestMac != device.mac) {
+                            device.copy(mac = bestMac)
                         } else {
                             device
                         }
@@ -870,11 +877,109 @@ class TcastController {
     }
 
     fun sendRemoteKey(key: RemoteKey) {
+        if (_uiState.value.connectionState !is ConnectionState.Connected && PlatformBridge.hasIrEmitter) {
+            scope.launch {
+                val ok = irMutex.withLock { PlatformBridge.sendIrKey(key) }
+                if (ok) {
+                    appendLog(LogDirection.TX, "红外发送按键 ${key.label}", "RCA 38kHz")
+                } else {
+                    emitToast("红外发射失败，请检查系统红外权限或硬件状态")
+                }
+            }
+            return
+        }
         sendRawCommand(TcastCommands.keyCode(key), label = "遥控按键 ${key.label} (${key.keyCode})")
     }
 
     fun sendShortcut(shortcut: QuickShortcut) {
+        if (_uiState.value.connectionState !is ConnectionState.Connected && PlatformBridge.hasIrEmitter) {
+            if (shortcut == QuickShortcut.SignalSource || shortcut == QuickShortcut.SystemSettings) {
+                scope.launch {
+                    val ok = irMutex.withLock { PlatformBridge.sendIrShortcut(shortcut) }
+                    if (ok) {
+                        appendLog(LogDirection.TX, "红外发送快捷功能 ${shortcut.label}", "RCA 38kHz")
+                    } else {
+                        emitToast("红外发射失败，请检查系统红外状态")
+                    }
+                }
+            } else {
+                emitToast("「${shortcut.label}」需连接局域网 Wi-Fi 电视后使用")
+            }
+            return
+        }
         sendRawCommand(TcastCommands.shortcut(shortcut), label = "快捷功能 ${shortcut.label}")
+    }
+
+    fun wakeUpTv(target: TcastDevice? = null) {
+        if (_uiState.value.isWakingTv) return
+        val device = target
+            ?: _uiState.value.rememberedDevice
+            ?: (_uiState.value.connectionState as? ConnectionState.Connected)?.device
+        val hasIr = PlatformBridge.hasIrEmitter
+        val mac = device?.mac?.trim().orEmpty()
+        val hasWolMac = mac.isNotEmpty()
+        if (!hasIr && !hasWolMac) {
+            emitToast("本机无红外发射器且暂无已记忆电视 MAC，请先连接电视一次")
+            return
+        }
+
+        _uiState.update { it.copy(isWakingTv = true) }
+        wakeTvJob?.cancel()
+        wakeTvJob = scope.launch {
+            try {
+                var irSent = false
+                var wolSent = false
+                var wolError: String? = null
+
+                if (hasIr) {
+                    irSent = irMutex.withLock { PlatformBridge.sendIrKey(RemoteKey.Power) }
+                    if (irSent) {
+                        appendLog(LogDirection.TX, "红外发射点亮/电源指令", "RCA 38kHz keyCode=213")
+                    } else {
+                        appendLog(LogDirection.ERR, "红外电源发射失败")
+                    }
+                }
+
+                if (hasWolMac) {
+                    val net = PlatformBridge.getLanNetworkInfo()
+                    _uiState.update { it.copy(networkInfo = net) }
+                    val wolRes = PlatformBridge.sendWakeOnLan(
+                        macAddress = mac,
+                        targetIp = device?.ip,
+                        broadcastIp = net.broadcastIp
+                    )
+                    wolRes.onSuccess {
+                        wolSent = true
+                        appendLog(
+                            LogDirection.TX,
+                            "已发送 WOL 网络唤醒魔术包",
+                            "mac=$mac ip=${device?.ip ?: "-"} bcast=${net.broadcastIp ?: "255.255.255.255"}"
+                        )
+                    }.onFailure { err ->
+                        wolError = err.message ?: "发送 WOL 唤醒包失败"
+                        appendLog(LogDirection.ERR, "WOL 网络唤醒失败", wolError.orEmpty())
+                    }
+                }
+
+                val targetLabel = device?.name?.takeIf { it.isNotBlank() } ?: mac.ifBlank { "电视" }
+                val message = when {
+                    irSent && wolSent -> "已同时发射红外电源信号并向「$targetLabel」发送 WOL 唤醒包"
+                    irSent -> "已发射红外电源信号（请将手机红外口对准电视）"
+                    wolSent -> "已向「$targetLabel」发送 WOL 网络唤醒包（需电视开启快速开机/网络待机）"
+                    else -> "唤醒电视失败：${wolError ?: "红外发射不可用"}"
+                }
+                emitToast(message)
+
+                if ((irSent || wolSent) &&
+                    _uiState.value.connectionState !is ConnectionState.Connected &&
+                    !_uiState.value.isScanning
+                ) {
+                    startDiscovery(autoStarted = true)
+                }
+            } finally {
+                _uiState.update { it.copy(isWakingTv = false) }
+            }
+        }
     }
 
     fun sendTextInput(text: String): Boolean {
@@ -2447,6 +2552,7 @@ class TcastController {
         tvAppsTimeoutJob?.cancel()
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
+        wakeTvJob?.cancel()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)
         commandChannel.close()
