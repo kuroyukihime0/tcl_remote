@@ -10,6 +10,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
@@ -72,10 +74,12 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun App(
-    onRegisterBackInterceptor: ((() -> Boolean)?) -> Unit = {}
+    onRegisterBackInterceptor: ((() -> Boolean)?) -> Unit = {},
+    onSystemBarThemeChanged: (useDarkBars: Boolean) -> Unit = {}
 ) {
     val systemDark = isSystemInDarkTheme()
     var showDeviceCenter by remember { mutableStateOf(false) }
+    var isRemoteTouchpadActive by remember { mutableStateOf(false) }
 
     val controller = remember { TcastController() }
     val state by controller.uiState.collectAsState()
@@ -89,6 +93,7 @@ fun App(
     }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val saveableStateHolder = rememberSaveableStateHolder()
 
     DisposableEffect(controller) {
         onDispose {
@@ -110,10 +115,10 @@ fun App(
         )
     }
 
-    LaunchedEffect(state.toastMessage) {
-        val msg = state.toastMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        controller.clearToast()
+    LaunchedEffect(state.toastEvent) {
+        val event = state.toastEvent ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(event.message)
+        controller.clearToast(event.id)
     }
 
     TcastTheme(darkTheme = darkTheme) {
@@ -129,6 +134,12 @@ fun App(
         }
 
         val pagerState = rememberPagerState(initialPage = 0, pageCount = { navItems.size })
+
+        // Keep Android status/navigation bar icon contrast synced with dark theme & dark terminal screen
+        val useDarkSystemBars = darkTheme || (!showDeviceCenter && pagerState.currentPage == 3)
+        LaunchedEffect(useDarkSystemBars) {
+            onSystemBarThemeChanged(useDarkSystemBars)
+        }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isWide = maxWidth >= 840.dp
@@ -183,18 +194,21 @@ fun App(
                                 onBack = closeDeviceCenter
                             )
                         } else {
-                            MainTabContent(
-                                page = pagerState.currentPage,
-                                state = state,
-                                controller = controller,
-                                isWide = true,
-                                darkTheme = darkTheme,
-                                onToggleTheme = toggleTheme,
-                                statusLabel = statusLabel,
-                                statusTint = statusTint,
-                                onOpenDeviceCenter = openDeviceCenter,
-                                bottomPadding = 12.dp
-                            )
+                            saveableStateHolder.SaveableStateProvider(key = pagerState.currentPage) {
+                                MainTabContent(
+                                    page = pagerState.currentPage,
+                                    state = state,
+                                    controller = controller,
+                                    isWide = true,
+                                    darkTheme = darkTheme,
+                                    onToggleTheme = toggleTheme,
+                                    statusLabel = statusLabel,
+                                    statusTint = statusTint,
+                                    onOpenDeviceCenter = openDeviceCenter,
+                                    onRemoteTouchpadModeChanged = { isRemoteTouchpadActive = it },
+                                    bottomPadding = 12.dp
+                                )
+                            }
                         }
                     }
                 }
@@ -202,6 +216,7 @@ fun App(
                 Box(modifier = Modifier.fillMaxSize()) {
                     HorizontalPager(
                         state = pagerState,
+                        userScrollEnabled = !showDeviceCenter && !(pagerState.currentPage == 0 && isRemoteTouchpadActive),
                         modifier = Modifier.fillMaxSize()
                     ) { page ->
                         MainTabContent(
@@ -214,12 +229,13 @@ fun App(
                             statusLabel = statusLabel,
                             statusTint = statusTint,
                             onOpenDeviceCenter = openDeviceCenter,
+                            onRemoteTouchpadModeChanged = { isRemoteTouchpadActive = it },
                             bottomPadding = 96.dp
                         )
                     }
 
                     AnimatedVisibility(
-                        visible = !isImeVisible,
+                        visible = !isImeVisible && !showDeviceCenter,
                         enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
                         exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
                         modifier = Modifier.align(Alignment.BottomCenter)
@@ -236,14 +252,24 @@ fun App(
                         enter = slideInHorizontally(initialOffsetX = { it / 3 }) + fadeIn(),
                         exit = slideOutHorizontally(targetOffsetX = { it / 3 }) + fadeOut()
                     ) {
-                        DeviceCenterPage(
-                            state = state,
-                            controller = controller,
-                            isWide = false,
-                            statusLabel = statusLabel,
-                            statusTint = statusTint,
-                            onBack = closeDeviceCenter
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {}
+                                )
+                        ) {
+                            DeviceCenterPage(
+                                state = state,
+                                controller = controller,
+                                isWide = false,
+                                statusLabel = statusLabel,
+                                statusTint = statusTint,
+                                onBack = closeDeviceCenter
+                            )
+                        }
                     }
                 }
             }
@@ -269,6 +295,7 @@ private fun MainTabContent(
     statusLabel: String,
     statusTint: androidx.compose.ui.graphics.Color,
     onOpenDeviceCenter: () -> Unit,
+    onRemoteTouchpadModeChanged: (Boolean) -> Unit,
     bottomPadding: androidx.compose.ui.unit.Dp
 ) {
     if (page == 3) {
@@ -336,6 +363,9 @@ private fun MainTabContent(
                 onSendShortcut = { controller.sendShortcut(it) },
                 onSendText = { controller.sendTextInput(it) },
                 onOpenDeviceCenter = onOpenDeviceCenter,
+                onTouchpadModeChanged = onRemoteTouchpadModeChanged,
+                onDismissLanSnapshot = { controller.clearLanSnapshotPreview() },
+                onOpenUrl = { controller.openExternalUrl(it) },
                 bottomPadding = bottomPadding
             )
             1 -> CloudRemoteScreen(
@@ -433,6 +463,7 @@ private fun DeviceCenterPage(
                 onDisconnect = { controller.disconnect() },
                 onForgetRemembered = { controller.forgetRememberedDevice() },
                 onManualConnect = { ip, name -> controller.addManualDeviceAndConnect(ip, name) },
+                onRemoveManualDevice = { controller.removeManualDevice(it) },
                 bottomPadding = 16.dp
             )
         }

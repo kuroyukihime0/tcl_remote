@@ -24,6 +24,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -40,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -65,20 +69,27 @@ import com.tcast.cmp.theme.TcastThemeTokens
 @Composable
 fun TerminalScreen(
     state: TcastUiState,
-    onSendRaw: (String) -> Unit,
+    onSendRaw: (String) -> Boolean,
     onClearLogs: () -> Unit,
     headerAction: @Composable () -> Unit,
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
-    var cmdInput by remember { mutableStateOf("") }
+    var cmdInput by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val density = LocalDensity.current
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
-    LaunchedEffect(state.logs.size) {
+    LaunchedEffect(state.logs.lastOrNull()?.id) {
         if (state.logs.isNotEmpty()) {
             listState.animateScrollToItem(state.logs.lastIndex)
+        }
+    }
+
+    val submitRaw = {
+        val clean = cmdInput.trim()
+        if (clean.isNotEmpty() && onSendRaw(clean)) {
+            cmdInput = ""
         }
     }
 
@@ -266,6 +277,8 @@ fun TerminalScreen(
                     )
                 },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { submitRaw() }),
                 shape = RoundedCornerShape(TcastRadii.sm),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Color(0xFF38BDF8),
@@ -278,12 +291,8 @@ fun TerminalScreen(
                 modifier = Modifier.weight(1f)
             )
             Button(
-                onClick = {
-                    if (cmdInput.isNotBlank()) {
-                        onSendRaw(cmdInput.trim())
-                        cmdInput = ""
-                    }
-                },
+                onClick = submitRaw,
+                enabled = cmdInput.isNotBlank(),
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Color(0xFF1D4ED8),

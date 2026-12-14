@@ -326,7 +326,7 @@ fun FloatingBottomDock(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
@@ -336,8 +336,8 @@ fun FloatingBottomDock(
             shadowElevation = if (ext.isDark) 0.dp else 4.dp
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 items.forEachIndexed { idx, item ->
@@ -348,9 +348,9 @@ fun FloatingBottomDock(
                             .clip(CircleShape)
                             .background(if (selected) accent.copy(alpha = ext.accentBadgeAlpha) else Color.Transparent)
                             .clickable { onSelect(idx) }
-                            .padding(horizontal = if (selected) 14.dp else 12.dp, vertical = 9.dp),
+                            .padding(horizontal = if (selected) 12.dp else 10.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
                             imageVector = item.icon,
@@ -393,6 +393,8 @@ fun DesktopRail(
             .fillMaxHeight()
             .background(ext.railSurface)
             .border(width = 1.dp, color = ext.cardBorder)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(horizontal = 14.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {

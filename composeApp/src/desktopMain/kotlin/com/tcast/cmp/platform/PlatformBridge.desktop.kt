@@ -17,10 +17,14 @@ import java.awt.Frame
 import java.io.File
 import java.net.InetAddress
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Locale
 import java.util.Properties
 import java.util.UUID
 import javax.swing.SwingUtilities
+import kotlin.concurrent.thread
 
 actual object PlatformBridge {
     actual val isDesktop: Boolean = true
@@ -41,10 +45,18 @@ actual object PlatformBridge {
         File(configDir, "cloud_account.properties")
     }
 
+    private val cloudPropsLock = Any()
+
     actual fun getDeviceName(): String {
         return runCatching {
             InetAddress.getLocalHost().hostName?.takeIf { it.isNotBlank() }
         }.getOrNull() ?: "TcastDeck Desktop"
+    }
+
+    actual fun getSystemVersionString(): String {
+        val os = System.getProperty("os.name").orEmpty().trim()
+        val ver = System.getProperty("os.version").orEmpty().trim()
+        return "$os $ver".trim().ifBlank { "Desktop" }
     }
 
     actual fun currentTimeMillis(): Long = System.currentTimeMillis()
@@ -84,7 +96,14 @@ actual object PlatformBridge {
             if (dir != null && file != null) {
                 val chosen = File(dir, file)
                 if (chosen.exists() && chosen.isFile) {
-                    onSelected(JvmTcastCore.buildLocalApkItem(chosen))
+                    thread(name = "TcastApkInspect", isDaemon = true) {
+                        val item = if (JvmTcastCore.isValidApkFile(chosen)) {
+                            JvmTcastCore.buildLocalApkItem(chosen)
+                        } else {
+                            null
+                        }
+                        onSelected(item)
+                    }
                     return@invokeLater
                 }
             }
@@ -192,26 +211,47 @@ actual object PlatformBridge {
 
     private fun storeCloudProps(props: Properties) {
         runCatching {
-            cloudAccountFile.outputStream().use { props.store(it, "TcastDeck TCL Cloud Account") }
+            val tmpFile = File(configDir, "cloud_account.properties.tmp")
+            tmpFile.outputStream().use { props.store(it, "TcastDeck TCL Cloud Account") }
+            runCatching {
+                Files.setPosixFilePermissions(
+                    tmpFile.toPath(),
+                    PosixFilePermissions.fromString("rw-------")
+                )
+            }
+            Files.move(
+                tmpFile.toPath(),
+                cloudAccountFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        }.onFailure {
+            runCatching {
+                cloudAccountFile.outputStream().use { props.store(it, "TcastDeck TCL Cloud Account") }
+                Files.setPosixFilePermissions(
+                    cloudAccountFile.toPath(),
+                    PosixFilePermissions.fromString("rw-------")
+                )
+            }
         }
     }
 
-    actual fun getClientDeviceId(): String {
+    actual fun getClientDeviceId(): String = synchronized(cloudPropsLock) {
         val props = loadCloudProps()
         val existing = props.getProperty("clientDeviceId").orEmpty().trim()
         if (existing.isNotEmpty()) return existing
         val generated = UUID.randomUUID().toString().replace("-", "")
         props.setProperty("clientDeviceId", generated)
         storeCloudProps(props)
-        return generated
+        generated
     }
 
-    actual fun loadCloudSession(): TclAccountSession? {
+    actual fun loadCloudSession(): TclAccountSession? = synchronized(cloudPropsLock) {
         val props = loadCloudProps()
         val accountId = props.getProperty("accountId").orEmpty().trim()
         val token = props.getProperty("token").orEmpty().trim()
         if (accountId.isEmpty() || token.isEmpty()) return null
-        return TclAccountSession(
+        TclAccountSession(
             accountId = accountId,
             token = token,
             refreshToken = props.getProperty("refreshToken").orEmpty(),
@@ -222,7 +262,7 @@ actual object PlatformBridge {
         )
     }
 
-    actual fun saveCloudSession(session: TclAccountSession) {
+    actual fun saveCloudSession(session: TclAccountSession) = synchronized(cloudPropsLock) {
         val props = loadCloudProps().apply {
             setProperty("accountId", session.accountId)
             setProperty("token", session.token)
@@ -235,7 +275,7 @@ actual object PlatformBridge {
         storeCloudProps(props)
     }
 
-    actual fun clearCloudSession() {
+    actual fun clearCloudSession() = synchronized(cloudPropsLock) {
         val props = loadCloudProps().apply {
             remove("accountId")
             remove("token")
@@ -267,7 +307,7 @@ actual object PlatformBridge {
         TclCloudApiClient.logout(session, getClientDeviceId())
 
     actual suspend fun cloudReportEquipment(session: TclAccountSession): Result<Unit> =
-        TclCloudApiClient.reportEquipment(session, getClientDeviceId(), getDeviceName())
+        TclCloudApiClient.reportEquipment(session, getClientDeviceId(), getDeviceName(), getSystemVersionString())
 
     actual suspend fun cloudGetFamilyInfo(session: TclAccountSession, familyId: String?): Result<CloudFamilyInfo> =
         TclCloudApiClient.getFamilyInfo(session, getClientDeviceId(), getDeviceName(), familyId)

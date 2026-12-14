@@ -3,7 +3,10 @@ package com.tcast.cmp.platform
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.ui.graphics.ImageBitmap
@@ -16,6 +19,8 @@ import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.UUID
 
 object AndroidPlatformHooks {
@@ -57,11 +62,59 @@ actual object PlatformBridge {
         }
     }
 
+    actual fun getSystemVersionString(): String {
+        val rel = Build.VERSION.RELEASE.orEmpty().trim()
+        return if (rel.isNotEmpty()) "Android $rel" else "Android"
+    }
+
     actual fun currentTimeMillis(): Long = System.currentTimeMillis()
 
     actual fun formatClockTime(millis: Long): String = JvmTcastCore.formatClockTime(millis)
 
-    actual fun getLanNetworkInfo(): NetworkInfo = JvmTcastCore.getLanNetworkInfo()
+    actual fun getLanNetworkInfo(): NetworkInfo {
+        val ctx = AndroidPlatformHooks.appContext
+        if (ctx != null) {
+            val wifiInfo = runCatching {
+                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return@runCatching null
+                val networks = listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()
+                for (net in networks.distinct()) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    ) continue
+                    val lp = cm.getLinkProperties(net) ?: continue
+                    for (linkAddr in lp.linkAddresses) {
+                        val addr = linkAddr.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            val bcast = computeBroadcast(addr.address, linkAddr.prefixLength)
+                            return@runCatching NetworkInfo(localIp = ip, broadcastIp = bcast)
+                        }
+                    }
+                }
+                null
+            }.getOrNull()
+            if (wifiInfo != null) return wifiInfo
+        }
+        return JvmTcastCore.getLanNetworkInfo()
+    }
+
+    private fun computeBroadcast(ipBytes: ByteArray, prefixLen: Int): String {
+        val mask = if (prefixLen <= 0) 0 else (-1 shl (32 - prefixLen.coerceAtMost(32)))
+        val ipInt = ((ipBytes[0].toInt() and 0xFF) shl 24) or
+            ((ipBytes[1].toInt() and 0xFF) shl 16) or
+            ((ipBytes[2].toInt() and 0xFF) shl 8) or
+            (ipBytes[3].toInt() and 0xFF)
+        val bcastInt = ipInt or mask.inv()
+        val out = byteArrayOf(
+            ((bcastInt ushr 24) and 0xFF).toByte(),
+            ((bcastInt ushr 16) and 0xFF).toByte(),
+            ((bcastInt ushr 8) and 0xFF).toByte(),
+            (bcastInt and 0xFF).toByte()
+        )
+        return runCatching { InetAddress.getByAddress(out).hostAddress }.getOrNull() ?: "255.255.255.255"
+    }
 
     actual fun legacyAesEncrypt(input: ByteArray): ByteArray? = JvmTcastCore.legacyAesEncrypt(input)
 
@@ -72,7 +125,30 @@ actual object PlatformBridge {
         onDeviceFound: (TcastDevice) -> Unit,
         onDeviceOffline: (String) -> Unit,
         onLog: (String) -> Unit
-    ): DiscoverySession = JvmTcastCore.startUdpDiscovery(networkInfo, onDeviceFound, onDeviceOffline, onLog)
+    ): DiscoverySession {
+        val multicastLock = runCatching {
+            val wm = AndroidPlatformHooks.appContext?.applicationContext
+                ?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.createMulticastLock("TcastDeckDiscovery")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+
+        return JvmTcastCore.startUdpDiscovery(
+            networkInfo = networkInfo,
+            onDeviceFound = onDeviceFound,
+            onDeviceOffline = onDeviceOffline,
+            onLog = onLog,
+            onStopCallback = {
+                runCatching {
+                    if (multicastLock?.isHeld == true) {
+                        multicastLock.release()
+                    }
+                }
+            }
+        )
+    }
 
     actual suspend fun connectTcp(
         ip: String,
@@ -256,7 +332,7 @@ actual object PlatformBridge {
         TclCloudApiClient.logout(session, getClientDeviceId())
 
     actual suspend fun cloudReportEquipment(session: TclAccountSession): Result<Unit> =
-        TclCloudApiClient.reportEquipment(session, getClientDeviceId(), deviceModelName())
+        TclCloudApiClient.reportEquipment(session, getClientDeviceId(), deviceModelName(), getSystemVersionString())
 
     actual suspend fun cloudGetFamilyInfo(session: TclAccountSession, familyId: String?): Result<CloudFamilyInfo> =
         TclCloudApiClient.getFamilyInfo(session, getClientDeviceId(), deviceModelName(), familyId)
