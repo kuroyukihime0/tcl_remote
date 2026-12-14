@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-14
+
+### Added
+- **启动自动检查更新与非强制更新弹窗**：
+  - 应用启动后默认在后台静默检查 GitHub Releases 新版本（无打扰、失败或已是最新不弹 Toast），可在「设置 → 软件更新策略」中随时关闭；
+  - 检测到更高版本时弹出全局更新内容弹窗，展示版本号变化、可滚动更新日志与安装包信息，不强制下载或更新（支持点击外部/返回/「稍后再说」跳过），Android 端支持弹窗内直接下载安装或切换后台下载；
+  - 支持「忽略此版本更新」并持久化记录：同一版本不再自动弹窗，更高新版本发布时仍会自动提醒，且可在「设置」或「关于与更新」中随时恢复提示。
+
 ## [1.7.0] - 2026-12-14
 
 ### Added
@@ -154,7 +162,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.1...develop
+[1.7.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.0...v1.6.1
