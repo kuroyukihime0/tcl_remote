@@ -519,7 +519,9 @@ fun TcastBrandMark(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier.clip(RoundedCornerShape(TcastRadii.xs))) {
         val w = size.width
         val h = size.height
-        val s = minOf(w, h) / 108f
+        // Map the 72x72 active adaptive-icon viewport (18..90) onto the full square brand mark
+        val s = minOf(w, h) / 72f
+        fun px(v: Float) = (v - 18f) * s
 
         // Background gradient matching launcher icon
         drawRect(
@@ -530,71 +532,64 @@ fun TcastBrandMark(modifier: Modifier = Modifier) {
             )
         )
 
-        // TV Deck card
+        // TV Deck card (centered with balanced padding)
         drawRoundRect(
-            color = Color(0xFFFFFFFF),
-            topLeft = Offset(20f * s, 26f * s),
-            size = Size(58f * s, 43f * s),
-            cornerRadius = CornerRadius(11f * s, 11f * s)
-        )
-        // Top headerTint strip
-        drawRoundRect(
-            color = Color(0xFFE3ECFC),
-            topLeft = Offset(20f * s, 26f * s),
-            size = Size(58f * s, 13f * s),
-            cornerRadius = CornerRadius(11f * s, 11f * s)
+            color = Color(0xFFE6EFFD),
+            topLeft = Offset(px(27.5f), px(32.5f)),
+            size = Size(47f * s, 35f * s),
+            cornerRadius = CornerRadius(8f * s, 8f * s)
         )
         // Lower white sheet covering bottom corners of header strip
         drawRoundRect(
             color = Color(0xFFFFFFFF),
-            topLeft = Offset(20f * s, 35f * s),
-            size = Size(58f * s, 34f * s),
-            cornerRadius = CornerRadius(8f * s, 8f * s)
+            topLeft = Offset(px(27.5f), px(40f)),
+            size = Size(47f * s, 27.5f * s),
+            cornerRadius = CornerRadius(6.5f * s, 6.5f * s)
         )
 
         // Pill TV stand
         drawRoundRect(
             color = Color(0xFFE9F0FD),
-            topLeft = Offset(35f * s, 74f * s),
-            size = Size(23f * s, 4.5f * s),
-            cornerRadius = CornerRadius(2.25f * s, 2.25f * s)
+            topLeft = Offset(px(41f), px(71.4f)),
+            size = Size(16f * s, 3.2f * s),
+            cornerRadius = CornerRadius(1.6f * s, 1.6f * s)
         )
 
         // Cast dot + two arcs
-        val origin = Offset(31f * s, 60f * s)
-        drawCircle(color = Color(0xFF1D4ED8), radius = 3.5f * s, center = origin)
+        val origin = Offset(px(35.5f), px(60.5f))
+        drawCircle(color = Color(0xFF1D4ED8), radius = 2.6f * s, center = origin)
         drawArc(
             color = Color(0xFF1D4ED8),
             startAngle = -90f,
             sweepAngle = 90f,
             useCenter = false,
-            topLeft = Offset(origin.x - 10.5f * s, origin.y - 10.5f * s),
-            size = Size(21f * s, 21f * s),
-            style = Stroke(width = 3.6f * s, cap = StrokeCap.Round)
+            topLeft = Offset(origin.x - 8.4f * s, origin.y - 8.4f * s),
+            size = Size(16.8f * s, 16.8f * s),
+            style = Stroke(width = 2.7f * s, cap = StrokeCap.Round)
         )
         drawArc(
             color = Color(0xFF0E7490),
             startAngle = -90f,
             sweepAngle = 90f,
             useCenter = false,
-            topLeft = Offset(origin.x - 18f * s, origin.y - 18f * s),
-            size = Size(36f * s, 36f * s),
-            style = Stroke(width = 3.6f * s, cap = StrokeCap.Round)
+            topLeft = Offset(origin.x - 14.6f * s, origin.y - 14.6f * s),
+            size = Size(29.2f * s, 29.2f * s),
+            style = Stroke(width = 2.7f * s, cap = StrokeCap.Round)
         )
 
         // Floating D-pad wheel badge
-        val wheelCenter = Offset(72f * s, 65f * s)
-        drawCircle(color = Color(0xFF0F1B33), radius = 15.5f * s, center = wheelCenter)
+        val wheelCenter = Offset(px(68.5f), px(62.5f))
+        drawCircle(color = Color(0xFF0F1B33), radius = 12f * s, center = wheelCenter)
         drawCircle(
             brush = Brush.linearGradient(
                 colors = listOf(Color(0xFF6D28D9), Color(0xFF1D4ED8), Color(0xFF06B6D4)),
-                start = Offset(wheelCenter.x - 13f * s, wheelCenter.y - 13f * s),
-                end = Offset(wheelCenter.x + 13f * s, wheelCenter.y + 13f * s)
+                start = Offset(wheelCenter.x - 10.2f * s, wheelCenter.y - 10.2f * s),
+                end = Offset(wheelCenter.x + 10.2f * s, wheelCenter.y + 10.2f * s)
             ),
-            radius = 13f * s,
+            radius = 10.2f * s,
             center = wheelCenter
         )
-        drawCircle(color = Color.White, radius = 4f * s, center = wheelCenter)
-        drawCircle(color = Color(0xFF1D4ED8), radius = 1.7f * s, center = wheelCenter)
+        drawCircle(color = Color.White, radius = 2.9f * s, center = wheelCenter)
+        drawCircle(color = Color(0xFF1D4ED8), radius = 1.2f * s, center = wheelCenter)
     }
 }
