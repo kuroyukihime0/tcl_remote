@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.Terminal
@@ -62,6 +63,7 @@ import com.tcast.cmp.theme.TcastTheme
 import com.tcast.cmp.theme.TcastThemeTokens
 import com.tcast.cmp.theme.TwoLayerSoftTonalShell
 import com.tcast.cmp.ui.AppsScreen
+import com.tcast.cmp.ui.CloudRemoteScreen
 import com.tcast.cmp.ui.DevicesScreen
 import com.tcast.cmp.ui.RemoteScreen
 import com.tcast.cmp.ui.SettingsAboutScreen
@@ -119,6 +121,7 @@ fun App(
         val navItems = remember {
             listOf(
                 NavTabItem("遥控", Icons.Rounded.SettingsRemote) { TcastThemeTokens.colors.primaryBlue },
+                NavTabItem("远控", Icons.Rounded.Public) { TcastThemeTokens.colors.semanticViolet },
                 NavTabItem("应用", Icons.Rounded.Apps) { TcastThemeTokens.colors.accentPurple },
                 NavTabItem("终端", Icons.Rounded.Terminal) { TcastThemeTokens.colors.semanticSky },
                 NavTabItem("设置", Icons.Rounded.Settings) { TcastThemeTokens.colors.accentCyan }
@@ -268,7 +271,7 @@ private fun MainTabContent(
     onOpenDeviceCenter: () -> Unit,
     bottomPadding: androidx.compose.ui.unit.Dp
 ) {
-    if (page == 2) {
+    if (page == 3) {
         // Dedicated dark immersive terminal canvas (#0B1020)
         TerminalScreen(
             state = state,
@@ -290,8 +293,9 @@ private fun MainTabContent(
 
     val ext = TcastThemeTokens.colors
     val (title, subtitle) = when (page) {
-        0 -> "电视遥控器" to "方向轮盘 · 触控手势 · 快捷 Intent 与文字输入"
-        1 -> "应用推送与管理" to "本地 Ktor APK 局域网推送 · 电视端应用控制"
+        0 -> "电视遥控器" to "局域网方向轮盘 · 触控手势 · 快捷 Intent 与文字输入"
+        1 -> "远程控制" to "TCL 云端账号登录 · 广域网截屏预览 · 远程关机与家庭绑定"
+        2 -> "应用推送与管理" to "本地 Ktor APK 局域网推送 · 电视端应用控制"
         else -> "设置与关于" to "外观偏好 · 自动发现策略 · GitHub Release 更新检查"
     }
 
@@ -334,7 +338,27 @@ private fun MainTabContent(
                 onOpenDeviceCenter = onOpenDeviceCenter,
                 bottomPadding = bottomPadding
             )
-            1 -> AppsScreen(
+            1 -> CloudRemoteScreen(
+                cloudState = state.cloud,
+                isWide = isWide,
+                onLoginWithPassword = { phone, pwd -> controller.cloudLoginWithPassword(phone, pwd) },
+                onImportManualSession = { id, tok, ref -> controller.cloudImportManualSession(id, tok, ref) },
+                onRefreshSession = { controller.cloudRefreshSession() },
+                onLogout = { controller.cloudLogout() },
+                onRefreshFamily = { controller.cloudRefreshFamilyInfo(silent = false) },
+                onSelectDevice = { controller.cloudSelectDevice(it) },
+                onCaptureSnapshot = { controller.cloudCaptureSnapshot() },
+                onRemotePowerOff = { controller.cloudRemotePowerOff() },
+                onRemotePlayUrl = { controller.cloudRemotePlayUrl(it) },
+                onBindTvDevice = { controller.cloudBindTvDevice(it) },
+                onRemoveTvDevice = { controller.cloudRemoveTvDevice(it) },
+                onAcceptInvite = { controller.cloudAcceptInvite(it) },
+                onCreateInvite = { controller.cloudCreateInvite() },
+                onUpdateFamilyName = { controller.cloudUpdateFamilyName(it) },
+                onOpenUrl = { controller.openExternalUrl(it) },
+                bottomPadding = bottomPadding
+            )
+            2 -> AppsScreen(
                 state = state,
                 isWide = isWide,
                 onPickApk = { controller.pickAndAddLocalApk() },
