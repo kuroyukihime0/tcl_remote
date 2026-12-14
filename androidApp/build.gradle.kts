@@ -13,9 +13,9 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
-val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.6.0"
+val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.6.1"
 val appVersionName = (findProperty("appVersion") as String?)?.removePrefix("v")?.ifBlank { null } ?: defaultAppVersion
-val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 8
+val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 9
 val requireReleaseSigning = (findProperty("requireReleaseSigning") as String?)?.equals("true", ignoreCase = true) == true
 
 if (requireReleaseSigning && !hasReleaseSigning) {

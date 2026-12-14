@@ -14,7 +14,7 @@ val resolvedAppVersion = (findProperty("appVersion") as String?)
     ?.removePrefix("v")
     ?.ifBlank { null }
     ?: (findProperty("app.version") as String?)
-    ?: "1.6.0"
+    ?: "1.6.1"
 
 val generatedMetaDir = layout.buildDirectory.dir("generated/tcastMeta/kotlin")
 
