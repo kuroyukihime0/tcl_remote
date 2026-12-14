@@ -100,10 +100,11 @@ class TcastController {
     private val commandChannel = Channel<QueuedCommand>(capacity = 128, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val logChannel = Channel<PendingLog>(capacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-    // Cloud auth & session-scoped job lifecycle
+    // Cloud auth & session-scoped coroutine lifecycle
     private val cloudAuthMutex = Mutex()
     @Volatile
-    private var cloudSessionJob: Job = SupervisorJob(scope.coroutineContext[Job])
+    private var cloudSessionScope: CoroutineScope =
+        CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
     @Volatile
     private var cloudSessionEpoch: Long = 0L
     @Volatile
@@ -1079,7 +1080,7 @@ class TcastController {
     // -------------------------------------------------------------------------
 
     private fun launchCloudJob(block: suspend CoroutineScope.() -> Unit): Job =
-        scope.launch(cloudSessionJob) { block() }
+        cloudSessionScope.launch { block() }
 
     private fun tryClaimCloudOperation(): Boolean {
         var claimed = false
@@ -1249,8 +1250,8 @@ class TcastController {
         val committed = cloudAuthMutex.withLock {
             if (expectedStartEpoch != cloudSessionEpoch) return@withLock false
             cloudSessionEpoch++
-            cloudSessionJob.cancel()
-            cloudSessionJob = SupervisorJob(scope.coroutineContext[Job])
+            cloudSessionScope.cancel()
+            cloudSessionScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
             snapshotJob?.cancel()
             snapshotJob = null
             familyRefreshJob?.cancel()
@@ -1473,8 +1474,8 @@ class TcastController {
             val prevSession = cloudAuthMutex.withLock {
                 val s = _uiState.value.cloud.session
                 cloudSessionEpoch++
-                cloudSessionJob.cancel()
-                cloudSessionJob = SupervisorJob(scope.coroutineContext[Job])
+                cloudSessionScope.cancel()
+                cloudSessionScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
                 lastFailedRefreshToken = null
                 lastFailedRefreshAtMs = 0L
                 PlatformBridge.clearCloudSession()
@@ -2019,7 +2020,7 @@ class TcastController {
 
     fun dispose() {
         cloudSessionEpoch++
-        cloudSessionJob.cancel()
+        cloudSessionScope.cancel()
         connectJob?.cancel()
         snapshotJob?.cancel()
         familyRefreshJob?.cancel()
