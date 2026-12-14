@@ -1,9 +1,14 @@
 package com.tcast.cmp.platform
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import com.tcast.cmp.protocol.AppSettings
+import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
+import com.tcast.cmp.protocol.ThemeMode
 
 object AndroidPlatformHooks {
     var appContext: Context? = null
@@ -12,11 +17,16 @@ object AndroidPlatformHooks {
 
 actual object PlatformBridge {
     private const val PREFS_NAME = "tcast_deck_prefs"
+    private const val SETTINGS_PREFS_NAME = "tcast_deck_settings"
     private const val KEY_IP = "remembered_ip"
     private const val KEY_NAME = "remembered_name"
     private const val KEY_MAC = "remembered_mac"
     private const val KEY_FUNC = "remembered_func"
     private const val KEY_MANUAL = "remembered_manual"
+    private const val KEY_THEME_MODE = "theme_mode"
+    private const val KEY_AUTO_SCAN = "auto_scan_on_launch"
+    private const val KEY_AUTO_RECONNECT = "auto_reconnect_remembered"
+    private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
 
     actual val isDesktop: Boolean = false
 
@@ -99,4 +109,48 @@ actual object PlatformBridge {
             .clear()
             .apply()
     }
+
+    actual fun loadAppSettings(): AppSettings {
+        val ctx = AndroidPlatformHooks.appContext ?: return AppSettings()
+        val prefs = ctx.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+        val themeName = prefs.getString(KEY_THEME_MODE, ThemeMode.System.name).orEmpty()
+        val themeMode = ThemeMode.entries.firstOrNull { it.name == themeName } ?: ThemeMode.System
+        return AppSettings(
+            themeMode = themeMode,
+            autoScanOnLaunch = prefs.getBoolean(KEY_AUTO_SCAN, true),
+            autoReconnectRemembered = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
+            customDeviceName = prefs.getString(KEY_CUSTOM_DEVICE_NAME, "").orEmpty()
+        )
+    }
+
+    actual fun saveAppSettings(settings: AppSettings) {
+        val ctx = AndroidPlatformHooks.appContext ?: return
+        ctx.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_THEME_MODE, settings.themeMode.name)
+            .putBoolean(KEY_AUTO_SCAN, settings.autoScanOnLaunch)
+            .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnectRemembered)
+            .putString(KEY_CUSTOM_DEVICE_NAME, settings.customDeviceName)
+            .apply()
+    }
+
+    actual fun openUrl(url: String): Boolean {
+        val ctx = AndroidPlatformHooks.appContext ?: return false
+        return runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    actual suspend fun fetchLatestGitHubRelease(
+        repoSlug: String,
+        currentVersion: String
+    ): Result<GitHubReleaseInfo?> = JvmTcastCore.fetchLatestGitHubRelease(
+        repoSlug = repoSlug,
+        currentVersion = currentVersion,
+        isAndroid = true
+    )
 }

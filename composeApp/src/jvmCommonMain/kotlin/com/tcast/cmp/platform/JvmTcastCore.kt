@@ -2,6 +2,7 @@ package com.tcast.cmp.platform
 
 import com.tcast.cmp.protocol.CryptoMode
 import com.tcast.cmp.protocol.DiscoveryPacket
+import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TcastFraming
@@ -21,12 +22,20 @@ import io.ktor.util.cio.readChannel
 import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -34,6 +43,7 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -328,6 +338,121 @@ object JvmTcastCore {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private val githubJson = Json { ignoreUnknownKeys = true }
+
+    suspend fun fetchLatestGitHubRelease(
+        repoSlug: String,
+        currentVersion: String,
+        isAndroid: Boolean
+    ): Result<GitHubReleaseInfo?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val latestResp = requestGitHubApi(
+                url = "https://api.github.com/repos/$repoSlug/releases/latest",
+                currentVersion = currentVersion
+            )
+            val releaseObj: JsonObject? = when (latestResp.first) {
+                200 -> githubJson.parseToJsonElement(latestResp.second).jsonObject
+                404 -> {
+                    val listResp = requestGitHubApi(
+                        url = "https://api.github.com/repos/$repoSlug/releases?per_page=1",
+                        currentVersion = currentVersion
+                    )
+                    when (listResp.first) {
+                        200 -> {
+                            val arr = githubJson.parseToJsonElement(listResp.second) as? JsonArray
+                            arr?.firstOrNull()?.jsonObject
+                        }
+                        404 -> null
+                        else -> error(formatGitHubHttpError(listResp.first, listResp.second))
+                    }
+                }
+                else -> error(formatGitHubHttpError(latestResp.first, latestResp.second))
+            }
+
+            if (releaseObj == null) return@runCatching null
+
+            val tagName = releaseObj["tag_name"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+            val versionName = tagName.removePrefix("v").removePrefix("V").ifBlank { tagName }
+            val title = releaseObj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: tagName.ifBlank { "最新发行版" }
+            val body = releaseObj["body"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+            val publishedRaw = releaseObj["published_at"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val publishedAt = publishedRaw.substringBefore("T").ifBlank { publishedRaw }
+            val htmlUrl = releaseObj["html_url"]?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+                ?: "https://github.com/$repoSlug/releases"
+
+            val assets = (releaseObj["assets"] as? JsonArray)
+                ?.mapNotNull { el ->
+                    val obj = el as? JsonObject ?: return@mapNotNull null
+                    val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val dlUrl = obj["browser_download_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (name.isNotBlank() && dlUrl.isNotBlank()) name to dlUrl else null
+                }
+                .orEmpty()
+
+            val matchedAsset = selectPlatformAsset(assets, isAndroid)
+
+            GitHubReleaseInfo(
+                tagName = tagName.ifBlank { "v$versionName" },
+                versionName = versionName,
+                title = title,
+                releaseNotes = body,
+                publishedAt = publishedAt,
+                htmlUrl = htmlUrl,
+                downloadUrl = matchedAsset?.second ?: htmlUrl,
+                assetName = matchedAsset?.first.orEmpty()
+            )
+        }
+    }
+
+    private fun requestGitHubApi(url: String, currentVersion: String): Pair<Int, String> {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8000
+            readTimeout = 8000
+            instanceFollowRedirects = true
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "TcastDeck/$currentVersion")
+            setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+        }
+        return try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            code to body
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun formatGitHubHttpError(code: Int, body: String): String {
+        return when {
+            code == 403 && body.contains("rate limit", ignoreCase = true) ->
+                "GitHub API 访问频率受限，请稍后再试"
+            code == 403 -> "GitHub API 拒绝访问 (HTTP 403)"
+            code >= 500 -> "GitHub 服务暂时不可用 (HTTP $code)"
+            else -> "检查更新失败 (HTTP $code)"
+        }
+    }
+
+    private fun selectPlatformAsset(
+        assets: List<Pair<String, String>>,
+        isAndroid: Boolean
+    ): Pair<String, String>? {
+        if (assets.isEmpty()) return null
+        if (isAndroid) {
+            return assets.firstOrNull { it.first.endsWith("-release.apk", ignoreCase = true) }
+                ?: assets.firstOrNull { it.first.endsWith(".apk", ignoreCase = true) }
+        }
+        val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+        return when {
+            os.contains("mac") -> assets.firstOrNull { it.first.endsWith(".dmg", ignoreCase = true) }
+            os.contains("win") -> assets.firstOrNull { it.first.endsWith(".msi", ignoreCase = true) }
+            else -> assets.firstOrNull { it.first.endsWith(".deb", ignoreCase = true) }
+        }
     }
 }
 
