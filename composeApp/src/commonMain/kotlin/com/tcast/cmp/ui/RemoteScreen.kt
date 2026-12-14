@@ -77,14 +77,15 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -104,19 +105,12 @@ import com.tcast.cmp.theme.SoftCard
 import com.tcast.cmp.theme.StatusPill
 import com.tcast.cmp.theme.TcastRadii
 import com.tcast.cmp.theme.TcastThemeTokens
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.hypot
-
-private sealed interface LanImageDecodeState {
-    data object Decoding : LanImageDecodeState
-    data class Decoded(val bitmap: ImageBitmap) : LanImageDecodeState
-    data object Failed : LanImageDecodeState
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -128,8 +122,6 @@ fun RemoteScreen(
     onSendText: (String) -> Boolean,
     onOpenDeviceCenter: () -> Unit,
     onTouchpadModeChanged: (Boolean) -> Unit = {},
-    onDismissLanSnapshot: () -> Unit = {},
-    onOpenUrl: (String) -> Unit = {},
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
@@ -270,82 +262,6 @@ fun RemoteScreen(
             dismissButton = {
                 TextButton(onClick = { showPowerConfirm = false }) {
                     Text("取消")
-                }
-            }
-        )
-    }
-
-    val lanShot = state.lanSnapshotPreview
-    if (lanShot != null) {
-        val decodeState by produceState<LanImageDecodeState>(
-            initialValue = LanImageDecodeState.Decoding,
-            key1 = lanShot.imageBytes
-        ) {
-            val bmp = withContext(Dispatchers.Default) {
-                PlatformBridge.decodeImageBitmap(lanShot.imageBytes)
-            }
-            value = if (bmp != null) LanImageDecodeState.Decoded(bmp) else LanImageDecodeState.Failed
-        }
-        AlertDialog(
-            onDismissRequest = onDismissLanSnapshot,
-            title = { Text("局域网电视截屏 (${lanShot.capturedAtText})", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(TcastRadii.sm))
-                        .background(ext.terminalCanvas),
-                    contentAlignment = Alignment.Center
-                ) {
-                    when (val ds = decodeState) {
-                        LanImageDecodeState.Decoding -> {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    color = ext.accentCyan,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                                Text("正在解码截屏...", fontSize = 12.sp, color = Color(0xFF94A3B8))
-                            }
-                        }
-                        is LanImageDecodeState.Decoded -> {
-                            Image(
-                                bitmap = ds.bitmap,
-                                contentDescription = "局域网电视截屏",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
-                        LanImageDecodeState.Failed -> {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(12.dp)
-                            ) {
-                                Icon(Icons.Rounded.ErrorOutline, null, tint = ext.semanticRed, modifier = Modifier.size(26.dp))
-                                Text(
-                                    text = "图片解码失败，可点击下方「浏览器打开原图」查看",
-                                    fontSize = 12.sp,
-                                    color = Color(0xFFFCA5A5),
-                                    textAlign = TextAlign.Center
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = onDismissLanSnapshot) {
-                    Text("关闭")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { onOpenUrl(lanShot.imageUrl) }) {
-                    Text("浏览器打开原图")
                 }
             }
         )
@@ -494,8 +410,12 @@ private fun DpadWheel(
     Box(
         modifier = Modifier
             .size(wheelDiameter)
-            .semantics {
+            .clearAndSetSemantics {
                 contentDescription = "方向轮盘与确认键"
+                onClick(label = "确认 OK") {
+                    currentOnSendKey(RemoteKey.Ok)
+                    true
+                }
                 customActions = listOf(
                     CustomAccessibilityAction("方向上") { currentOnSendKey(RemoteKey.Up); true },
                     CustomAccessibilityAction("方向下") { currentOnSendKey(RemoteKey.Down); true },
@@ -674,15 +594,15 @@ private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
     val swipeThresholdPx = remember(density) { with(density) { 32.dp.toPx() } }
     val tapSlopPx = remember(density) { with(density) { 14.dp.toPx() } }
     var lastGestureKey by remember { mutableStateOf<RemoteKey?>(null) }
+    var resetJob by remember { mutableStateOf<Job?>(null) }
 
     fun emitGesture(key: RemoteKey) {
         currentOnSendKey(key)
         lastGestureKey = key
-        scope.launch {
+        resetJob?.cancel()
+        resetJob = scope.launch {
             delay(240L)
-            if (lastGestureKey == key) {
-                lastGestureKey = null
-            }
+            lastGestureKey = null
         }
     }
 
@@ -690,6 +610,20 @@ private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .height(220.dp)
+            .clearAndSetSemantics {
+                contentDescription = "触控手势板，滑动控制方向，单击确认"
+                onClick(label = "确认 OK") {
+                    emitGesture(RemoteKey.Ok)
+                    true
+                }
+                customActions = listOf(
+                    CustomAccessibilityAction("方向上") { emitGesture(RemoteKey.Up); true },
+                    CustomAccessibilityAction("方向下") { emitGesture(RemoteKey.Down); true },
+                    CustomAccessibilityAction("方向左") { emitGesture(RemoteKey.Left); true },
+                    CustomAccessibilityAction("方向右") { emitGesture(RemoteKey.Right); true },
+                    CustomAccessibilityAction("确认 OK") { emitGesture(RemoteKey.Ok); true }
+                )
+            }
             .clip(RoundedCornerShape(TcastRadii.lg))
             .background(ext.subtleSurface)
             .border(
@@ -704,17 +638,25 @@ private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
                     val startPos = down.position
                     var lastPos = startPos
                     var maxDistance = 0f
+                    var finishedByUp = false
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
                         lastPos = change.position
                         val dist = hypot(lastPos.x - startPos.x, lastPos.y - startPos.y)
                         if (dist > maxDistance) maxDistance = dist
-                        change.consume()
-                        if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                        if (event.type == PointerEventType.Release && change.changedToUpIgnoreConsumed()) {
+                            change.consume()
+                            finishedByUp = true
                             break
                         }
+                        if (!change.pressed) {
+                            // Interrupted or cancelled by system / multi-touch; ignore without firing keys
+                            break
+                        }
+                        change.consume()
                     }
+                    if (!finishedByUp) return@awaitEachGesture
                     val dx = lastPos.x - startPos.x
                     val dy = lastPos.y - startPos.y
                     if (maxDistance <= tapSlopPx) {
@@ -891,7 +833,7 @@ private fun PillActionIcon(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
         Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = tint, maxLines = 1, softWrap = false)
     }
 }
@@ -918,7 +860,7 @@ private fun RemotePillButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(18.dp))
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(5.dp))
             Text(
                 text = label,

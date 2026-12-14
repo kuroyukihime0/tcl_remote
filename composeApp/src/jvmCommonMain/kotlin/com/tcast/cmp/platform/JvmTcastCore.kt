@@ -155,9 +155,14 @@ object JvmTcastCore {
             try {
                 // Prefer binding port 6537 with SO_REUSEADDR so passive TV BR_ENTRY / BR_EXIT broadcasts are received
                 val socket = runCatching {
-                    DatagramSocket(null).apply {
-                        reuseAddress = true
-                        bind(InetSocketAddress(TcastFraming.UDP_DISCOVERY_PORT))
+                    val s = DatagramSocket(null)
+                    try {
+                        s.reuseAddress = true
+                        s.bind(InetSocketAddress(TcastFraming.UDP_DISCOVERY_PORT))
+                        s
+                    } catch (e: Throwable) {
+                        runCatching { s.close() }
+                        throw e
                     }
                 }.getOrElse {
                     if (!networkInfo.localIp.isNullOrBlank()) {
@@ -816,6 +821,10 @@ class KtorApkHttpServer : ApkHttpServer {
     override fun registerApk(md5: String, filePath: String, fileName: String): String {
         files[md5] = File(filePath) to fileName
         return "http://$hostIp:$port/apk/$md5"
+    }
+
+    override fun unregisterApk(md5: String) {
+        files.remove(md5)
     }
 
     override fun stop() {

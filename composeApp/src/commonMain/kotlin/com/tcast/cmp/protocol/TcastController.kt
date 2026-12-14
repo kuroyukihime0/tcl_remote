@@ -80,6 +80,7 @@ class TcastController {
     private var familyRefreshJob: Job? = null
     private var smsSendJob: Job? = null
     private var smsCooldownJob: Job? = null
+    private val apkPushJobsMutex = Mutex()
     private val apkPushTimeoutJobs = mutableMapOf<String, Job>()
 
     private var logCounter = 0L
@@ -87,6 +88,7 @@ class TcastController {
     private val connectionGen = MutableStateFlow(0L)
     private val discoveryGen = MutableStateFlow(0L)
     private val smsSendSeq = MutableStateFlow(0L)
+    private val familyRefreshSeq = MutableStateFlow(0L)
     @Volatile
     private var negotiatedCryptoMode: CryptoMode = CryptoMode.Plain
     @Volatile
@@ -105,8 +107,10 @@ class TcastController {
     @Volatile
     private var cloudSessionScope: CoroutineScope =
         CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
-    @Volatile
-    private var cloudSessionEpoch: Long = 0L
+    private val cloudSessionEpochFlow = MutableStateFlow(0L)
+    private val cloudSessionEpoch: Long
+        get() = cloudSessionEpochFlow.value
+    private fun nextCloudSessionEpoch(): Long = cloudSessionEpochFlow.updateAndGet { it + 1L }
     @Volatile
     private var lastFailedRefreshToken: String? = null
     @Volatile
@@ -289,16 +293,25 @@ class TcastController {
                     offlineJobsMutex.withLock {
                         if (discoveryGen.value != myGen) return@withLock
                         offlineRemoveJobs.remove(offlineIp)?.cancel()
-                        offlineRemoveJobs[offlineIp] = scope.launch {
-                            delay(5_000L)
-                            if (discoveryGen.value != myGen) return@launch
-                            offlineJobsMutex.withLock { offlineRemoveJobs.remove(offlineIp) }
-                            _uiState.update { state ->
-                                val remaining = state.devices.filterNot { it.ip == offlineIp && !it.isManual }
-                                state.copy(devices = remaining)
+                        lateinit var removeJob: Job
+                        removeJob = scope.launch {
+                            try {
+                                delay(5_000L)
+                                if (discoveryGen.value != myGen) return@launch
+                                _uiState.update { state ->
+                                    val remaining = state.devices.filterNot { it.ip == offlineIp && !it.isManual }
+                                    state.copy(devices = remaining)
+                                }
+                                appendLog(LogDirection.SYS, "设备已离线移除", "ip=$offlineIp")
+                            } finally {
+                                offlineJobsMutex.withLock {
+                                    if (offlineRemoveJobs[offlineIp] === removeJob) {
+                                        offlineRemoveJobs.remove(offlineIp)
+                                    }
+                                }
                             }
-                            appendLog(LogDirection.SYS, "设备已离线移除", "ip=$offlineIp")
                         }
+                        offlineRemoveJobs[offlineIp] = removeJob
                     }
                 }
             },
@@ -314,15 +327,13 @@ class TcastController {
     }
 
     fun stopDiscovery(silent: Boolean = false) {
-        val prevGen = discoveryGen.updateAndGet { it + 1L }
+        discoveryGen.updateAndGet { it + 1L }
         discoverySession?.stop()
         discoverySession = null
         scope.launch {
             offlineJobsMutex.withLock {
-                if (discoveryGen.value == prevGen) {
-                    offlineRemoveJobs.values.forEach { it.cancel() }
-                    offlineRemoveJobs.clear()
-                }
+                offlineRemoveJobs.values.forEach { it.cancel() }
+                offlineRemoveJobs.clear()
             }
         }
         if (_uiState.value.isScanning) {
@@ -453,7 +464,7 @@ class TcastController {
                             }
                             scope.launch {
                                 connectMutex.withLock {
-                                    if (myGen != connectionGen.value) return@withLock
+                                    if (myGen != connectionGen.value || tcpSession == null) return@withLock
                                     pendingHandshake = null
                                     heartbeatJob?.cancel()
                                     heartbeatJob = null
@@ -461,6 +472,7 @@ class TcastController {
                                     tvAppsTimeoutJob = null
                                     tcpSession = null
                                     drainPendingCommands()
+                                    failActiveApkPushes()
                                     _uiState.update {
                                         it.copy(
                                             connectionState = ConnectionState.Disconnected,
@@ -590,6 +602,8 @@ class TcastController {
         isAuto: Boolean,
         logTitle: String
     ) {
+        // Invalidate current generation so any queued onDisconnected callback cannot overwrite Error state
+        connectionGen.updateAndGet { it + 1L }
         pendingHandshake = null
         if (tcpSession === session) tcpSession = null
         session.close()
@@ -629,6 +643,7 @@ class TcastController {
         tcpSession = null
         old?.close()
         drainPendingCommands()
+        failActiveApkPushes()
         negotiatedCryptoMode = CryptoMode.Plain
         _uiState.update {
             it.copy(
@@ -714,7 +729,9 @@ class TcastController {
             }
             is TcastCommands.ParsedResponse.AppProgress -> {
                 val hasMd5 = parsed.md5.isNotBlank()
+                var matchedIds = emptyList<String>()
                 _uiState.update { state ->
+                    val ids = mutableListOf<String>()
                     val updated = state.localApks.map { item ->
                         val matched = if (hasMd5) {
                             item.md5.equals(parsed.md5, ignoreCase = true)
@@ -722,15 +739,26 @@ class TcastController {
                             parsed.pkgName.isNotBlank() && item.packageName.equals(parsed.pkgName, ignoreCase = true)
                         }
                         if (matched) {
-                            if (parsed.status == ApkPushStatus.Installed || parsed.status == ApkPushStatus.Failed) {
-                                apkPushTimeoutJobs.remove(item.id)?.cancel()
-                            }
+                            ids.add(item.id)
                             item.copy(status = parsed.status, progress = parsed.progress)
                         } else {
                             item
                         }
                     }
+                    matchedIds = ids
                     state.copy(localApks = updated)
+                }
+                if (matchedIds.isNotEmpty()) {
+                    when (parsed.status) {
+                        ApkPushStatus.Installed, ApkPushStatus.Failed -> {
+                            matchedIds.forEach { cancelApkWatchdog(it) }
+                        }
+                        ApkPushStatus.Downloading, ApkPushStatus.Installing -> {
+                            // Reset inactivity watchdog whenever TV reports fresh progress
+                            matchedIds.forEach { scheduleApkWatchdog(it) }
+                        }
+                        else -> Unit
+                    }
                 }
                 when (parsed.status) {
                     ApkPushStatus.Installed -> emitToast("${parsed.apkName.ifBlank { parsed.pkgName }} 安装完成")
@@ -761,7 +789,8 @@ class TcastController {
             is TcastCommands.ParsedResponse.ShotPicResult -> {
                 if (parsed.code == 0 && isAllowedLanSnapshotUrl(parsed.imageUrl, device.ip)) {
                     scope.launch {
-                        val img = PlatformBridge.cloudDownloadBytes(parsed.imageUrl)
+                        // Disable HTTP redirects for LAN snapshots to prevent SSRF off the local network
+                        val img = PlatformBridge.cloudDownloadBytes(parsed.imageUrl, followRedirects = false)
                         if (generation != connectionGen.value) return@launch
                         img.onSuccess { bytes ->
                             val timeText = PlatformBridge.formatClockTime(PlatformBridge.currentTimeMillis())
@@ -805,8 +834,9 @@ class TcastController {
         val clean = url.trim()
         if (!clean.startsWith("http://") && !clean.startsWith("https://")) return false
         val afterScheme = clean.substringAfter("://").substringBefore("/").substringBefore("?").substringBefore("#")
-        val host = afterScheme.substringAfterLast("@").substringBefore(":").lowercase()
-        if (host.isBlank()) return false
+        if (afterScheme.contains("@")) return false
+        val host = afterScheme.substringBefore(":").lowercase()
+        if (!isValidIpv4(host)) return false
         if (host == tvIp.lowercase()) return true
         return host.startsWith("192.168.") || host.startsWith("10.") ||
             Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\.").containsMatchIn(host)
@@ -866,10 +896,100 @@ class TcastController {
         }
     }
 
-    fun removeLocalApk(itemId: String) {
-        apkPushTimeoutJobs.remove(itemId)?.cancel()
+    private fun scheduleApkWatchdog(itemId: String) {
+        scope.launch {
+            apkPushJobsMutex.withLock {
+                apkPushTimeoutJobs.remove(itemId)?.cancel()
+                lateinit var watchdog: Job
+                watchdog = scope.launch {
+                    try {
+                        delay(APK_PUSH_INACTIVITY_TIMEOUT_MS)
+                        var timedOutName: String? = null
+                        _uiState.update { state ->
+                            val current = state.localApks.firstOrNull { it.id == itemId }
+                            if (current != null &&
+                                (current.status == ApkPushStatus.Serving ||
+                                    current.status == ApkPushStatus.Downloading ||
+                                    current.status == ApkPushStatus.Installing)
+                            ) {
+                                timedOutName = current.appName.ifBlank { current.fileName }
+                                state.copy(
+                                    localApks = state.localApks.map {
+                                        if (it.id == itemId) it.copy(status = ApkPushStatus.Failed) else it
+                                    }
+                                )
+                            } else {
+                                timedOutName = null
+                                state
+                            }
+                        }
+                        timedOutName?.let { name ->
+                            emitToast("$name 推送超时，电视未继续回传进度")
+                            appendLog(LogDirection.ERR, "APK 推送无响应超时", name)
+                        }
+                    } finally {
+                        apkPushJobsMutex.withLock {
+                            if (apkPushTimeoutJobs[itemId] === watchdog) {
+                                apkPushTimeoutJobs.remove(itemId)
+                            }
+                        }
+                    }
+                }
+                apkPushTimeoutJobs[itemId] = watchdog
+            }
+        }
+    }
+
+    private fun cancelApkWatchdog(itemId: String) {
+        scope.launch {
+            apkPushJobsMutex.withLock {
+                apkPushTimeoutJobs.remove(itemId)?.cancel()
+            }
+        }
+    }
+
+    private fun failActiveApkPushes() {
+        scope.launch {
+            apkPushJobsMutex.withLock {
+                apkPushTimeoutJobs.values.forEach { it.cancel() }
+                apkPushTimeoutJobs.clear()
+            }
+        }
         _uiState.update { state ->
+            val hasBusy = state.localApks.any {
+                it.status == ApkPushStatus.Serving ||
+                    it.status == ApkPushStatus.Downloading ||
+                    it.status == ApkPushStatus.Installing
+            }
+            if (!hasBusy) {
+                state
+            } else {
+                state.copy(
+                    localApks = state.localApks.map { item ->
+                        if (item.status == ApkPushStatus.Serving ||
+                            item.status == ApkPushStatus.Downloading ||
+                            item.status == ApkPushStatus.Installing
+                        ) {
+                            item.copy(status = ApkPushStatus.Failed)
+                        } else {
+                            item
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    fun removeLocalApk(itemId: String) {
+        cancelApkWatchdog(itemId)
+        var removedMd5: String? = null
+        _uiState.update { state ->
+            val target = state.localApks.firstOrNull { it.id == itemId }
+            removedMd5 = target?.md5
             state.copy(localApks = state.localApks.filterNot { it.id == itemId })
+        }
+        removedMd5?.takeIf { it.isNotBlank() }?.let { md5 ->
+            apkHttpServer.unregisterApk(md5)
         }
     }
 
@@ -910,27 +1030,9 @@ class TcastController {
                     md5 = item.md5
                 )
                 sendRawCommand(cmd, label = "推送本地 APK ${item.appName}")
-                // Watchdog so a non-responsive TV never leaves the push button permanently disabled
-                apkPushTimeoutJobs.remove(item.id)?.cancel()
-                apkPushTimeoutJobs[item.id] = scope.launch {
-                    delay(90_000L)
-                    _uiState.update { state ->
-                        val current = state.localApks.firstOrNull { it.id == item.id }
-                        if (current != null &&
-                            (current.status == ApkPushStatus.Downloading || current.status == ApkPushStatus.Installing) &&
-                            current.progress == 0
-                        ) {
-                            state.copy(
-                                localApks = state.localApks.map {
-                                    if (it.id == item.id) it.copy(status = ApkPushStatus.Failed) else it
-                                }
-                            )
-                        } else {
-                            state
-                        }
-                    }
-                    apkPushTimeoutJobs.remove(item.id)
-                }
+                scheduleApkWatchdog(item.id)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 val msg = e.message ?: "本地 APK HTTP 服务启动失败"
                 _uiState.update { state ->
@@ -1249,7 +1351,7 @@ class TcastController {
     ): Boolean {
         val committed = cloudAuthMutex.withLock {
             if (expectedStartEpoch != cloudSessionEpoch) return@withLock false
-            cloudSessionEpoch++
+            nextCloudSessionEpoch()
             cloudSessionScope.cancel()
             cloudSessionScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
             snapshotJob?.cancel()
@@ -1461,7 +1563,12 @@ class TcastController {
     }
 
     fun cloudLogout() {
+        val prevSession = _uiState.value.cloud.session
+        // Immediately bump epoch & cancel active cloud coroutines (including blocked HTTP via disconnect hook)
+        // so logout is instantaneous and never blocked behind an in-flight token refresh on cloudAuthMutex.
+        val logoutEpoch = nextCloudSessionEpoch()
         smsSendSeq.update { it + 1L }
+        familyRefreshSeq.update { it + 1L }
         smsSendJob?.cancel()
         smsSendJob = null
         smsCooldownJob?.cancel()
@@ -1470,20 +1577,21 @@ class TcastController {
         snapshotJob = null
         familyRefreshJob?.cancel()
         familyRefreshJob = null
+        cloudSessionScope.cancel()
+        cloudSessionScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
+        lastFailedRefreshToken = null
+        lastFailedRefreshAtMs = 0L
+        PlatformBridge.clearCloudSession()
+        _uiState.update { it.copy(cloud = CloudRemoteUiState()) }
+        emitToast("已退出 TCL 账号并清除本地凭证")
+        appendLog(LogDirection.SYS, "已退出 TCL 账号并清除凭证")
         scope.launch {
-            val prevSession = cloudAuthMutex.withLock {
-                val s = _uiState.value.cloud.session
-                cloudSessionEpoch++
-                cloudSessionScope.cancel()
-                cloudSessionScope = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
-                lastFailedRefreshToken = null
-                lastFailedRefreshAtMs = 0L
-                PlatformBridge.clearCloudSession()
-                _uiState.update { it.copy(cloud = CloudRemoteUiState()) }
-                s
+            // Re-verify disk cleanup once any cancelled refresh releases cloudAuthMutex
+            cloudAuthMutex.withLock {
+                if (cloudSessionEpoch == logoutEpoch) {
+                    PlatformBridge.clearCloudSession()
+                }
             }
-            emitToast("已退出 TCL 账号并清除本地凭证")
-            appendLog(LogDirection.SYS, "已退出 TCL 账号并清除凭证")
             if (prevSession != null) {
                 PlatformBridge.cloudLogout(prevSession)
             }
@@ -1493,6 +1601,7 @@ class TcastController {
     fun cloudRefreshFamilyInfo(silent: Boolean = false, useCurrentFamilyId: Boolean = true) {
         if (_uiState.value.cloud.session == null) return
         val epoch = cloudSessionEpoch
+        val mySeq = familyRefreshSeq.updateAndGet { it + 1L }
         _uiState.update { it.copy(cloud = it.cloud.copy(isLoadingFamily = true, lastError = null)) }
         familyRefreshJob?.cancel()
         familyRefreshJob = launchCloudJob {
@@ -1505,7 +1614,7 @@ class TcastController {
                 val result = executeWithCloudAutoRefresh(epoch) { sess ->
                     PlatformBridge.cloudGetFamilyInfo(sess, currentFamilyId)
                 }
-                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                if (epoch != cloudSessionEpoch || familyRefreshSeq.value != mySeq) return@launchCloudJob
                 result.onSuccess { family ->
                     _uiState.update { state ->
                         val prevSel = state.cloud.selectedDeviceId
@@ -1536,7 +1645,7 @@ class TcastController {
                     appendLog(LogDirection.ERR, "获取远程家庭设备失败", msg)
                 }
             } finally {
-                if (epoch == cloudSessionEpoch) {
+                if (epoch == cloudSessionEpoch && familyRefreshSeq.value == mySeq) {
                     _uiState.update { it.copy(cloud = it.cloud.copy(isLoadingFamily = false)) }
                 }
             }
@@ -2019,7 +2128,7 @@ class TcastController {
     }
 
     fun dispose() {
-        cloudSessionEpoch++
+        nextCloudSessionEpoch()
         cloudSessionScope.cancel()
         connectJob?.cancel()
         snapshotJob?.cancel()
@@ -2027,8 +2136,6 @@ class TcastController {
         smsSendJob?.cancel()
         smsCooldownJob?.cancel()
         tvAppsTimeoutJob?.cancel()
-        apkPushTimeoutJobs.values.forEach { it.cancel() }
-        apkPushTimeoutJobs.clear()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)
         commandChannel.close()
@@ -2050,5 +2157,6 @@ class TcastController {
         private const val SNAPSHOT_MAX_ATTEMPTS = 8
         private const val SNAPSHOT_RETRY_INTERVAL_MS = 2_500L
         private const val TOKEN_REFRESH_FAILURE_COOLDOWN_MS = 15_000L
+        private const val APK_PUSH_INACTIVITY_TIMEOUT_MS = 90_000L
     }
 }

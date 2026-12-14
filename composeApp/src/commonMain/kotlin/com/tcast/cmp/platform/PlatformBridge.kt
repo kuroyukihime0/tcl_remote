@@ -31,6 +31,7 @@ interface ApkHttpServer {
     val port: Int
     suspend fun start(localIp: String): Int
     fun registerApk(md5: String, filePath: String, fileName: String): String
+    fun unregisterApk(md5: String)
     fun stop()
 }
 
@@ -93,6 +94,6 @@ expect object PlatformBridge {
     suspend fun cloudRemotePowerOff(session: TclAccountSession, tvDeviceId: String): Result<Unit>
     suspend fun cloudTriggerRemoteSnapshot(session: TclAccountSession, tvDeviceId: String): Result<Unit>
     suspend fun cloudPollRemoteSnapshotUrl(session: TclAccountSession, tvDeviceId: String): Result<String?>
-    suspend fun cloudDownloadBytes(url: String): Result<ByteArray>
+    suspend fun cloudDownloadBytes(url: String, followRedirects: Boolean = true): Result<ByteArray>
     suspend fun cloudRemotePlayUrl(session: TclAccountSession, tvDeviceId: String, videoUrl: String): Result<Unit>
 }

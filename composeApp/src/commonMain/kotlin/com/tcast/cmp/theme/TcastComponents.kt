@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.Icon
@@ -428,10 +430,15 @@ fun DesktopRail(
             .border(width = 1.dp, color = ext.cardBorder)
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 14.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -453,7 +460,7 @@ fun DesktopRail(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
 
             items.forEachIndexed { idx, item ->
                 val selected = idx == selectedIndex
@@ -464,13 +471,13 @@ fun DesktopRail(
                         .clip(RoundedCornerShape(TcastRadii.sm))
                         .background(if (selected) accent.copy(alpha = ext.accentBadgeAlpha) else Color.Transparent)
                         .clickable { onSelect(idx) }
-                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Icon(
                         imageVector = item.icon,
-                        contentDescription = item.label,
+                        contentDescription = null,
                         tint = if (selected) accent else ext.textSecondary,
                         modifier = Modifier.size(20.dp)
                     )
@@ -484,7 +491,7 @@ fun DesktopRail(
             }
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             statusBadge()
             Row(
                 modifier = Modifier
@@ -499,7 +506,7 @@ fun DesktopRail(
             ) {
                 Icon(
                     imageVector = themeToggleIcon,
-                    contentDescription = "切换主题",
+                    contentDescription = null,
                     tint = ext.primaryBlue,
                     modifier = Modifier.size(18.dp)
                 )
