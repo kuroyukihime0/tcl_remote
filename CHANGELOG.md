@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-14
+
+### Fixed
+- 修复 GitHub Actions CD（`.github/workflows/cd.yml`）在步骤级 `if:` 条件中直接引用 `secrets.ANDROID_KEYSTORE_BASE64` 导致的 `Invalid workflow file` 语法校验失败问题，改为通过 `env` 注入后在 `run` 脚本中判断并解码 Release Keystore。
+
 ## [1.2.0] - 2026-12-14
 
 ### Added
@@ -48,7 +53,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.1...develop
+[1.2.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/kuroyukihime0/tcl_remote/compare/8c3112b...v1.1.0
 [1.0.0]: https://github.com/kuroyukihime0/tcl_remote/commit/8c3112b
