@@ -23,6 +23,7 @@ import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,6 +35,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
@@ -57,6 +59,7 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -472,11 +475,13 @@ object JvmTcastCore {
                     val obj = el as? JsonObject ?: return@mapNotNull null
                     val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     val dlUrl = obj["browser_download_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    if (name.isNotBlank() && dlUrl.isNotBlank()) name to dlUrl else null
+                    val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                    if (name.isNotBlank() && dlUrl.isNotBlank()) Triple(name, dlUrl, size) else null
                 }
                 .orEmpty()
 
             val matchedAsset = selectPlatformAsset(assets, isAndroid)
+            val sha256Asset = assets.firstOrNull { it.first.equals("SHA256SUMS.txt", ignoreCase = true) }
 
             GitHubReleaseInfo(
                 tagName = tagName.ifBlank { "v$versionName" },
@@ -486,9 +491,232 @@ object JvmTcastCore {
                 publishedAt = publishedAt,
                 htmlUrl = htmlUrl,
                 downloadUrl = matchedAsset?.second ?: htmlUrl,
-                assetName = matchedAsset?.first.orEmpty()
+                assetName = matchedAsset?.first.orEmpty(),
+                assetSizeBytes = matchedAsset?.third ?: 0L,
+                sha256Url = sha256Asset?.second.orEmpty()
             )
         }
+    }
+
+    private const val MAX_UPDATE_APK_BYTES = 256L * 1024L * 1024L
+    private const val MAX_UPDATE_REDIRECTS = 6
+
+    suspend fun downloadApkUpdate(
+        targetDir: File,
+        downloadUrl: String,
+        fileName: String,
+        expectedSizeBytes: Long,
+        sha256Url: String,
+        currentVersion: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onVerifying: () -> Unit = {}
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val activeConnRef = AtomicReference<HttpURLConnection?>(null)
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { activeConnRef.get()?.disconnect() }
+            }
+        }
+        var partFile: File? = null
+        try {
+            val cleanUrl = downloadUrl.trim()
+            if (!cleanUrl.startsWith("https://", ignoreCase = true)) {
+                return@withContext Result.failure(IllegalArgumentException("仅支持通过 HTTPS 下载应用更新包"))
+            }
+            if (!targetDir.exists()) {
+                targetDir.mkdirs()
+            }
+            val safeName = File(fileName.trim()).name
+                .replace(Regex("[/\\\\:*?\"<>|]"), "_")
+                .ifBlank { "TcastDeck-update.apk" }
+                .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
+
+            val tmpFile = File(targetDir, "${UUID.randomUUID()}_$safeName.part")
+            partFile = tmpFile
+
+            val conn = openHttpsWithRedirects(
+                initialUrl = cleanUrl,
+                currentVersion = currentVersion,
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 30_000,
+                activeConnRef = activeConnRef
+            )
+            val actualSha256: String
+            var downloaded = 0L
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("下载安装包失败 (HTTP $code)")
+                }
+                val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSizeBytes.coerceAtLeast(0L)
+                if (contentLen > MAX_UPDATE_APK_BYTES) {
+                    error("安装包大小超过 256MB 安全上限")
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                var lastReportAt = 0L
+                var lastReportPercent = -1
+                onProgress(0L, contentLen)
+
+                conn.inputStream.use { input ->
+                    tmpFile.outputStream().use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            if (!currentCoroutineContext().isActive) {
+                                throw CancellationException("已取消更新下载")
+                            }
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            downloaded += read
+                            if (downloaded > MAX_UPDATE_APK_BYTES) {
+                                error("安装包大小超过 256MB 安全上限")
+                            }
+                            output.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+
+                            val now = System.currentTimeMillis()
+                            val pct = if (contentLen > 0L) ((downloaded * 100L) / contentLen).toInt().coerceIn(0, 100) else -1
+                            if (now - lastReportAt >= 120L || (pct >= 0 && pct != lastReportPercent)) {
+                                lastReportAt = now
+                                lastReportPercent = pct
+                                val reportedTotal = if (contentLen > 0L) maxOf(contentLen, downloaded) else 0L
+                                onProgress(downloaded, reportedTotal)
+                            }
+                        }
+                    }
+                }
+                if (downloaded <= 0L) {
+                    error("下载的安装包为空")
+                }
+                onProgress(downloaded, downloaded)
+                actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+            } finally {
+                activeConnRef.set(null)
+                runCatching { conn.disconnect() }
+            }
+
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("已取消更新下载")
+            }
+
+            onVerifying()
+
+            if (!isValidApkFile(tmpFile)) {
+                error("下载的文件不是有效的 APK 安装包")
+            }
+
+            val cleanShaUrl = sha256Url.trim()
+            if (cleanShaUrl.startsWith("https://", ignoreCase = true) && fileName.isNotBlank()) {
+                val expectedSha = fetchExpectedSha256(
+                    sha256Url = cleanShaUrl,
+                    assetName = fileName,
+                    currentVersion = currentVersion,
+                    activeConnRef = activeConnRef
+                )
+                if (expectedSha != null && !expectedSha.equals(actualSha256, ignoreCase = true)) {
+                    error("安装包 SHA-256 校验失败，文件可能已损坏，请重试")
+                }
+            }
+
+            val finalFile = File(targetDir, safeName)
+            if (finalFile.exists()) {
+                finalFile.delete()
+            }
+            if (!tmpFile.renameTo(finalFile)) {
+                tmpFile.copyTo(finalFile, overwrite = true)
+                tmpFile.delete()
+            }
+            partFile = null
+
+            // Remove stale previous APKs / stray .part files to keep cache tidy
+            targetDir.listFiles()?.forEach { f ->
+                if (f.name != finalFile.name) {
+                    runCatching { f.delete() }
+                }
+            }
+
+            Result.success(finalFile.absolutePath)
+        } catch (ce: CancellationException) {
+            runCatching { partFile?.delete() }
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { partFile?.delete() }
+            Result.failure(t)
+        } finally {
+            activeConnRef.set(null)
+            cancelHandle.dispose()
+        }
+    }
+
+    private fun openHttpsWithRedirects(
+        initialUrl: String,
+        currentVersion: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        activeConnRef: AtomicReference<HttpURLConnection?>
+    ): HttpURLConnection {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_UPDATE_REDIRECTS) {
+            val uri = URI.create(currentUrl)
+            if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) {
+                error("拒绝不安全的非 HTTPS 下载地址")
+            }
+            val conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "TcastDeck/$currentVersion")
+                setRequestProperty("Accept", "application/octet-stream, */*")
+            }
+            activeConnRef.set(conn)
+            val code = conn.responseCode
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                val location = conn.getHeaderField("Location").orEmpty().trim()
+                activeConnRef.set(null)
+                runCatching { conn.disconnect() }
+                if (location.isEmpty()) {
+                    error("下载重定向缺少目标地址 (HTTP $code)")
+                }
+                if (hop == MAX_UPDATE_REDIRECTS) {
+                    error("下载重定向次数过多")
+                }
+                currentUrl = uri.resolve(location).toASCIIString()
+                continue
+            }
+            return conn
+        }
+        error("下载重定向异常")
+    }
+
+    private fun fetchExpectedSha256(
+        sha256Url: String,
+        assetName: String,
+        currentVersion: String,
+        activeConnRef: AtomicReference<HttpURLConnection?>
+    ): String? {
+        return runCatching {
+            val conn = openHttpsWithRedirects(
+                initialUrl = sha256Url,
+                currentVersion = currentVersion,
+                connectTimeoutMs = 6_000,
+                readTimeoutMs = 8_000,
+                activeConnRef = activeConnRef
+            )
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val text = conn.inputStream.use { readStreamLimited(it, 256 * 1024).toString(Charsets.UTF_8) }
+                val targetBase = File(assetName).name
+                val lineRegex = Regex("""^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$""")
+                text.lineSequence().firstNotNullOfOrNull { line ->
+                    val match = lineRegex.matchEntire(line) ?: return@firstNotNullOfOrNull null
+                    val nameInFile = File(match.groupValues[2].trim()).name
+                    if (nameInFile.equals(targetBase, ignoreCase = true)) match.groupValues[1].lowercase(Locale.ROOT) else null
+                }
+            } finally {
+                activeConnRef.set(null)
+                runCatching { conn.disconnect() }
+            }
+        }.getOrNull()
     }
 
     private fun requestGitHubApi(url: String, currentVersion: String): Pair<Int, String> {
@@ -539,9 +767,9 @@ object JvmTcastCore {
     }
 
     private fun selectPlatformAsset(
-        assets: List<Pair<String, String>>,
+        assets: List<Triple<String, String, Long>>,
         isAndroid: Boolean
-    ): Pair<String, String>? {
+    ): Triple<String, String, Long>? {
         if (assets.isEmpty()) return null
         if (isAndroid) {
             return assets.firstOrNull { it.first.endsWith("-release.apk", ignoreCase = true) }
@@ -559,7 +787,7 @@ object JvmTcastCore {
         if (extMatches.isEmpty()) return null
 
         // Match CPU architecture strictly when asset names specify an architecture token
-        val archMatched = extMatches.firstOrNull { (name, _) ->
+        val archMatched = extMatches.firstOrNull { (name, _, _) ->
             val lower = name.lowercase(Locale.ROOT)
             val mentionsArm = lower.contains("arm64") || lower.contains("aarch64")
             val mentionsX64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64")

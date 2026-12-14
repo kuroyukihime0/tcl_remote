@@ -18,6 +18,7 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.tcast.cmp.AppBuildInfo
 import com.tcast.cmp.protocol.AppSettings
 import com.tcast.cmp.protocol.CloudFamilyInfo
 import com.tcast.cmp.protocol.CloudInviteCode
@@ -27,6 +28,8 @@ import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
+import com.tcast.cmp.protocol.UpdateInstallResult
+import java.io.File
 import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -42,6 +45,8 @@ object AndroidPlatformHooks {
     var appContext: Context? = null
     @Volatile
     var apkPickerLauncher: ((callback: (LocalApkItem?) -> Unit) -> Unit)? = null
+    @Volatile
+    var apkInstallerLauncher: ((apkFilePath: String, onAsyncResult: ((UpdateInstallResult) -> Unit)?) -> UpdateInstallResult)? = null
     @Volatile
     var yidunCaptchaLauncher: ((captchaId: String, callback: (Result<String>) -> Unit) -> (() -> Unit))? = null
     @Volatile
@@ -364,6 +369,39 @@ actual object PlatformBridge {
         currentVersion = currentVersion,
         isAndroid = true
     )
+
+    actual val supportsInAppUpdate: Boolean = true
+
+    actual suspend fun downloadAppUpdate(
+        downloadUrl: String,
+        fileName: String,
+        expectedSizeBytes: Long,
+        sha256Url: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onVerifying: () -> Unit
+    ): Result<String> {
+        val ctx = AndroidPlatformHooks.appContext
+            ?: return Result.failure(IllegalStateException("应用上下文未就绪，无法下载更新"))
+        return JvmTcastCore.downloadApkUpdate(
+            targetDir = File(ctx.cacheDir, "app_updates"),
+            downloadUrl = downloadUrl,
+            fileName = fileName,
+            expectedSizeBytes = expectedSizeBytes,
+            sha256Url = sha256Url,
+            currentVersion = AppBuildInfo.VERSION_NAME,
+            onProgress = onProgress,
+            onVerifying = onVerifying
+        )
+    }
+
+    actual fun installAppUpdate(
+        apkFilePath: String,
+        onAsyncResult: ((UpdateInstallResult) -> Unit)?
+    ): UpdateInstallResult {
+        val installer = AndroidPlatformHooks.apkInstallerLauncher
+            ?: return UpdateInstallResult.Failed("当前界面未就绪，无法调起系统安装器")
+        return installer(apkFilePath, onAsyncResult)
+    }
 
     actual fun getClientDeviceId(): String {
         val ctx = AndroidPlatformHooks.appContext

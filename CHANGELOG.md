@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-14
+
+### Added
+- **Android 应用内下载与安装更新**：
+  - 「关于与更新」页面在 Android 端新增「下载并安装」流程，支持直接从 GitHub Releases 流式下载匹配 APK、实时展示下载进度条/已下载大小/百分比，并支持随时取消或重试；
+  - 新增下载完整性与安全性多重校验：强制全程 HTTPS 重定向、自动拉取同版本 `SHA256SUMS.txt` 校验文件哈希、校验 APK 结构与目标包名（`com.tcast.cmp`），并在检测到 Debug/Release 签名不一致时给出清晰指引；
+  - 接入 `REQUEST_INSTALL_PACKAGES` 权限与受限于 `cache/app_updates/` 目录的 `FileProvider`，在 Android 8.0+ 未授予「允许安装未知应用」时自动跳转授权设置，授权返回后自动继续调起系统安装器。
+
 ## [1.6.2] - 2026-12-14
 
 ### Fixed
@@ -146,7 +154,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.2...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.0...develop
+[1.7.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.5.0...v1.6.0

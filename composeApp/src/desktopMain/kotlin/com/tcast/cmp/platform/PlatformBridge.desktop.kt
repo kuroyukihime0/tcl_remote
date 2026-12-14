@@ -12,6 +12,7 @@ import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
+import com.tcast.cmp.protocol.UpdateInstallResult
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -261,6 +262,22 @@ actual object PlatformBridge {
         currentVersion = currentVersion,
         isAndroid = false
     )
+
+    actual val supportsInAppUpdate: Boolean = false
+
+    actual suspend fun downloadAppUpdate(
+        downloadUrl: String,
+        fileName: String,
+        expectedSizeBytes: Long,
+        sha256Url: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onVerifying: () -> Unit
+    ): Result<String> = Result.failure(UnsupportedOperationException("桌面端请通过浏览器下载对应安装包"))
+
+    actual fun installAppUpdate(
+        apkFilePath: String,
+        onAsyncResult: ((UpdateInstallResult) -> Unit)?
+    ): UpdateInstallResult = UpdateInstallResult.Failed("桌面端暂不支持应用内安装，请使用浏览器下载安装包")
 
     private fun loadCloudProps(): Properties {
         val props = Properties()

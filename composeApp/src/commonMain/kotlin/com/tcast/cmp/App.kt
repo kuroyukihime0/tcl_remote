@@ -578,6 +578,9 @@ private fun MainTabContent(
                 onForgetRemembered = { controller.forgetRememberedDevice() },
                 onOpenDeviceCenter = onOpenDeviceCenter,
                 onCheckUpdates = { controller.checkForUpdates() },
+                onDownloadAndInstallUpdate = { controller.downloadAndInstallUpdate() },
+                onCancelUpdateDownload = { controller.cancelUpdateDownload() },
+                onInstallDownloadedUpdate = { controller.installDownloadedUpdate() },
                 onOpenUrl = { controller.openExternalUrl(it) },
                 bottomPadding = bottomPadding
             )
