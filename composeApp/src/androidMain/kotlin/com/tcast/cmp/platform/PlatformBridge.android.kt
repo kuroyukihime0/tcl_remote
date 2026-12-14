@@ -9,6 +9,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Looper
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -29,15 +30,17 @@ import com.tcast.cmp.protocol.ThemeMode
 import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.URI
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 object AndroidPlatformHooks {
     var appContext: Context? = null
     var apkPickerLauncher: ((callback: (LocalApkItem?) -> Unit) -> Unit)? = null
-    var yidunCaptchaLauncher: ((captchaId: String, callback: (Result<String>) -> Unit) -> Unit)? = null
+    var yidunCaptchaLauncher: ((captchaId: String, callback: (Result<String>) -> Unit) -> (() -> Unit))? = null
     var hapticViewRef: WeakReference<View>? = null
 }
 
@@ -138,7 +141,8 @@ actual object PlatformBridge {
         networkInfo: NetworkInfo,
         onDeviceFound: (TcastDevice) -> Unit,
         onDeviceOffline: (String) -> Unit,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        onStopped: (() -> Unit)?
     ): DiscoverySession {
         val multicastLock = runCatching {
             val wm = AndroidPlatformHooks.appContext?.applicationContext
@@ -149,19 +153,29 @@ actual object PlatformBridge {
             }
         }.getOrNull()
 
-        return JvmTcastCore.startUdpDiscovery(
-            networkInfo = networkInfo,
-            onDeviceFound = onDeviceFound,
-            onDeviceOffline = onDeviceOffline,
-            onLog = onLog,
-            onStopCallback = {
-                runCatching {
-                    if (multicastLock?.isHeld == true) {
-                        multicastLock.release()
-                    }
+        val releaseLock: () -> Unit = {
+            runCatching {
+                if (multicastLock?.isHeld == true) {
+                    multicastLock.release()
                 }
             }
-        )
+        }
+
+        return try {
+            JvmTcastCore.startUdpDiscovery(
+                networkInfo = networkInfo,
+                onDeviceFound = onDeviceFound,
+                onDeviceOffline = onDeviceOffline,
+                onLog = onLog,
+                onStopCallback = {
+                    releaseLock()
+                    onStopped?.invoke()
+                }
+            )
+        } catch (t: Throwable) {
+            releaseLock()
+            throw t
+        }
     }
 
     actual suspend fun connectTcp(
@@ -243,6 +257,13 @@ actual object PlatformBridge {
             .apply()
     }
 
+    @Volatile
+    private var cachedVibrator: Vibrator? = null
+    @Volatile
+    private var vibratorResolved: Boolean = false
+    @Volatile
+    private var deviceHasVibrator: Boolean = false
+
     actual fun performHaptic(kind: HapticKind) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             val view = AndroidPlatformHooks.hapticViewRef?.get()
@@ -252,54 +273,78 @@ actual object PlatformBridge {
                     HapticKind.Click -> HapticFeedbackConstants.VIRTUAL_KEY
                     HapticKind.Strong -> HapticFeedbackConstants.LONG_PRESS
                 }
-                if (view.performHapticFeedback(constant)) {
-                    return
-                }
+                // Respect system-wide touch haptic setting when View is attached
+                view.performHapticFeedback(constant)
+                return
             }
         }
         val ctx = AndroidPlatformHooks.appContext ?: return
+        val systemHapticEnabled = runCatching {
+            Settings.System.getInt(ctx.contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) != 0
+        }.getOrDefault(true)
+        if (!systemHapticEnabled) return
+
         runCatching {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            } ?: return
-            if (!vibrator.hasVibrator()) return
-            when {
+            if (!vibratorResolved) {
+                val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                cachedVibrator = vib
+                deviceHasVibrator = vib?.hasVibrator() == true
+                vibratorResolved = true
+            }
+            val vibrator = cachedVibrator ?: return
+            if (!deviceHasVibrator) return
+            val ms = when (kind) {
+                HapticKind.Light -> 12L
+                HapticKind.Click -> 18L
+                HapticKind.Strong -> 32L
+            }
+            val effect = when {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
                     val effectId = when (kind) {
                         HapticKind.Light -> VibrationEffect.EFFECT_TICK
                         HapticKind.Click -> VibrationEffect.EFFECT_CLICK
                         HapticKind.Strong -> VibrationEffect.EFFECT_HEAVY_CLICK
                     }
-                    vibrator.vibrate(VibrationEffect.createPredefined(effectId))
-                }
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> {
-                    val ms = when (kind) {
-                        HapticKind.Light -> 12L
-                        HapticKind.Click -> 18L
-                        HapticKind.Strong -> 32L
+                    val predefinedSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        vibrator.areAllEffectsSupported(effectId) == Vibrator.VIBRATION_EFFECT_SUPPORT_YES
+                    } else {
+                        true
                     }
-                    vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
-                }
-                else -> {
-                    val ms = when (kind) {
-                        HapticKind.Light -> 12L
-                        HapticKind.Click -> 18L
-                        HapticKind.Strong -> 32L
+                    if (predefinedSupported) {
+                        VibrationEffect.createPredefined(effectId)
+                    } else {
+                        VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
                     }
-                    @Suppress("DEPRECATION")
-                    vibrator.vibrate(ms)
                 }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
+                else -> null
+            }
+            if (effect != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                vibrator.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH))
+            } else if (effect != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(effect)
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(ms)
             }
         }
     }
 
     actual fun openUrl(url: String): Boolean {
         val ctx = AndroidPlatformHooks.appContext ?: return false
+        val parsedUri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val scheme = parsedUri.scheme?.lowercase()
+        if ((scheme != "http" && scheme != "https") || parsedUri.host.isNullOrBlank()) {
+            return false
+        }
         return runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(parsedUri.toASCIIString())).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             ctx.startActivity(intent)
@@ -391,14 +436,21 @@ actual object PlatformBridge {
     actual suspend fun requestYiDunCaptcha(captchaId: String): Result<String> {
         val launcher = AndroidPlatformHooks.yidunCaptchaLauncher
             ?: return Result.failure(IllegalStateException("当前界面未就绪，无法弹出易盾验证"))
-        return suspendCancellableCoroutine { cont ->
-            val completed = AtomicBoolean(false)
-            launcher(captchaId) { result ->
-                if (completed.compareAndSet(false, true) && cont.isActive) {
-                    cont.resume(result)
+        return withTimeoutOrNull(180_000L) {
+            suspendCancellableCoroutine { cont ->
+                val completed = AtomicBoolean(false)
+                val cancelHandle = launcher(captchaId) { result ->
+                    if (completed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(result)
+                    }
+                }
+                cont.invokeOnCancellation {
+                    if (completed.compareAndSet(false, true)) {
+                        cancelHandle()
+                    }
                 }
             }
-        }
+        } ?: Result.failure(IllegalStateException("易盾人机验证超时，请重新点击获取验证码"))
     }
 
     actual suspend fun cloudSendSmsVerifyCode(phone: String, validate: String): Result<Unit> =

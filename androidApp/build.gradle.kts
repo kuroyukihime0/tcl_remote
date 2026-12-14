@@ -13,14 +13,21 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
-val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.5.0"
+val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.6.0"
 val appVersionName = (findProperty("appVersion") as String?)?.removePrefix("v")?.ifBlank { null } ?: defaultAppVersion
-val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 7
+val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 8
+val requireReleaseSigning = (findProperty("requireReleaseSigning") as String?)?.equals("true", ignoreCase = true) == true
+
+if (requireReleaseSigning && !hasReleaseSigning) {
+    throw GradleException(
+        "Release signing is required (-PrequireReleaseSigning=true) but ANDROID_KEYSTORE_PATH/PASSWORD/ALIAS/KEY_PASSWORD are incomplete or keystore file is missing."
+    )
+}
 
 android {
     namespace = "com.tcast.cmp"
     compileSdk {
-        version = release(37) {
+        version = release(libs.versions.android.compileSdk.get().toInt()) {
             minorApiLevel = 1
         }
     }
@@ -48,13 +55,17 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/INDEX.LIST"
-            excludes += "/META-INF/io.netty.versions.properties"
         }
     }
 
     buildTypes {
         getByName("release") {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {

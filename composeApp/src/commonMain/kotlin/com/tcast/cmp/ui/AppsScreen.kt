@@ -1,6 +1,7 @@
 package com.tcast.cmp.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -17,20 +19,27 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Http
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -41,6 +50,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -67,6 +77,7 @@ fun AppsScreen(
     isWide: Boolean,
     onPickApk: () -> Unit,
     onPushApk: (LocalApkItem) -> Unit,
+    onRemoveLocalApk: (String) -> Unit = {},
     onQueryTvApps: () -> Unit,
     onOpenTvApp: (TvAppInfo) -> Unit,
     onUninstallTvApp: (TvAppInfo) -> Unit,
@@ -74,13 +85,27 @@ fun AppsScreen(
 ) {
     val ext = TcastThemeTokens.colors
     var tabIndex by rememberSaveable { mutableStateOf(0) } // 0 = 本地 APK 推送, 1 = 电视已装应用
+    var tvAppQuery by rememberSaveable { mutableStateOf("") }
+    var hideSystemApps by rememberSaveable { mutableStateOf(false) }
     var pendingUninstallApp by remember { mutableStateOf<TvAppInfo?>(null) }
     val isConnected = state.connectionState is ConnectionState.Connected
     val columns = if (isWide) 2 else 1
 
+    val filteredTvApps = remember(state.tvApps, tvAppQuery, hideSystemApps) {
+        val q = tvAppQuery.trim().lowercase()
+        state.tvApps
+            .distinctBy { it.packageName }
+            .filter { app ->
+                (!hideSystemApps || !app.isSystemApp) &&
+                    (q.isEmpty() || app.name.lowercase().contains(q) || app.packageName.lowercase().contains(q))
+            }
+    }
+
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(
             start = 16.dp,
             end = 16.dp,
@@ -148,7 +173,7 @@ fun AppsScreen(
                         onClick = onPickApk,
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ext.primaryBlue,
+                            containerColor = ext.buttonPrimary,
                             contentColor = Color.White
                         ),
                         modifier = Modifier.fillMaxWidth()
@@ -199,11 +224,14 @@ fun AppsScreen(
                         ApkPushStatus.Installed -> ext.semanticGreen
                         ApkPushStatus.Failed -> ext.semanticRed
                     }
+                    val isBusyPushing = apk.status == ApkPushStatus.Serving ||
+                        apk.status == ApkPushStatus.Downloading ||
+                        apk.status == ApkPushStatus.Installing
                     SoftCard(radius = TcastRadii.md) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -230,26 +258,47 @@ fun AppsScreen(
                                 }
                             }
                             StatusPill(apk.status.label, statusTint)
+                            if (!isBusyPushing) {
+                                IconButton(
+                                    onClick = { onRemoveLocalApk(apk.id) },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "从列表移除",
+                                        tint = ext.textSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
 
-                        if (apk.status == ApkPushStatus.Downloading || apk.status == ApkPushStatus.Installing) {
+                        if (isBusyPushing) {
                             Spacer(Modifier.height(10.dp))
-                            LinearProgressIndicator(
-                                progress = { (apk.progress / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = statusTint
-                            )
+                            if (apk.status == ApkPushStatus.Serving ||
+                                (apk.status == ApkPushStatus.Downloading && apk.progress <= 0)
+                            ) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = statusTint
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    progress = { (apk.progress / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = statusTint
+                                )
+                            }
                         }
 
                         Spacer(Modifier.height(12.dp))
 
-                        val isBusyPushing = apk.status == ApkPushStatus.Downloading || apk.status == ApkPushStatus.Installing
                         Button(
                             onClick = { onPushApk(apk) },
                             enabled = isConnected && !isBusyPushing,
                             shape = CircleShape,
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = ext.accentCyan,
+                                containerColor = ext.buttonCyan,
                                 contentColor = Color.White
                             ),
                             modifier = Modifier.fillMaxWidth()
@@ -292,15 +341,22 @@ fun AppsScreen(
                             }
                             Button(
                                 onClick = onQueryTvApps,
+                                enabled = isConnected && !state.isLoadingTvApps,
                                 shape = CircleShape,
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = ext.primaryBlue,
+                                    containerColor = ext.buttonPrimary,
                                     contentColor = Color.White
                                 )
                             ) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text(if (state.isLoadingTvApps) "查询中..." else "刷新列表")
+                                Text(
+                                    when {
+                                        state.isLoadingTvApps -> "查询中..."
+                                        !isConnected -> "请先连接电视"
+                                        else -> "刷新列表"
+                                    }
+                                )
                             }
                         }
                     } else {
@@ -322,16 +378,86 @@ fun AppsScreen(
                             }
                             Button(
                                 onClick = onQueryTvApps,
+                                enabled = isConnected && !state.isLoadingTvApps,
                                 shape = CircleShape,
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = ext.primaryBlue,
+                                    containerColor = ext.buttonPrimary,
                                     contentColor = Color.White
                                 ),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text(if (state.isLoadingTvApps) "正在查询..." else "刷新电视应用列表", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = when {
+                                        state.isLoadingTvApps -> "正在查询..."
+                                        !isConnected -> "请先连接电视"
+                                        else -> "刷新电视应用列表"
+                                    },
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    if (state.tvApps.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = tvAppQuery,
+                                onValueChange = { tvAppQuery = it },
+                                placeholder = {
+                                    Text(
+                                        text = "搜索应用名或包名",
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Search, null, tint = ext.textSecondary, modifier = Modifier.size(18.dp))
+                                },
+                                trailingIcon = {
+                                    if (tvAppQuery.isNotEmpty()) {
+                                        IconButton(onClick = { tvAppQuery = "" }) {
+                                            Icon(Icons.Rounded.Close, "清空搜索", tint = ext.textSecondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(TcastRadii.sm),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = ext.primaryBlue,
+                                    unfocusedBorderColor = ext.cardBorder,
+                                    focusedTextColor = ext.textPrimary,
+                                    unfocusedTextColor = ext.textPrimary
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = if (hideSystemApps) ext.primaryBlue.copy(alpha = ext.accentBadgeAlpha) else ext.subtleSurface,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (hideSystemApps) ext.primaryBlue else ext.cardBorder
+                                ),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { hideSystemApps = !hideSystemApps }
+                            ) {
+                                Text(
+                                    text = if (hideSystemApps) "仅用户应用" else "隐藏系统",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (hideSystemApps) ext.primaryBlue else ext.textSecondary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                )
                             }
                         }
                     }
@@ -362,8 +488,31 @@ fun AppsScreen(
                         }
                     }
                 }
+            } else if (filteredTvApps.isEmpty()) {
+                item(span = { GridItemSpan(columns) }) {
+                    SoftCard(radius = TcastRadii.lg) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp, horizontal = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "未找到匹配的电视应用",
+                                fontWeight = FontWeight.SemiBold,
+                                color = ext.textPrimary,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "请调整搜索关键词或取消「仅用户应用」筛选",
+                                fontSize = 12.sp,
+                                color = ext.textSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
             } else {
-                items(state.tvApps, key = { it.packageName }) { app ->
+                items(filteredTvApps, key = { it.packageName }) { app ->
                     SoftCard(radius = TcastRadii.md) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Column(modifier = Modifier.fillMaxWidth()) {
@@ -393,24 +542,40 @@ fun AppsScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = { onOpenTvApp(app) },
+                                    enabled = isConnected,
                                     shape = CircleShape,
-                                    border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.4f)),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isConnected) ext.primaryBlue.copy(alpha = 0.45f) else ext.cardBorder
+                                    ),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = ext.primaryBlue,
+                                        disabledContentColor = ext.textSecondary
+                                    ),
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                                 ) {
-                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, tint = ext.primaryBlue, modifier = Modifier.size(15.dp))
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("打开", fontSize = 12.sp, color = ext.primaryBlue, maxLines = 1)
+                                    Text("打开", fontSize = 12.sp, maxLines = 1)
                                 }
                                 if (!app.isSystemApp) {
                                     OutlinedButton(
                                         onClick = { pendingUninstallApp = app },
+                                        enabled = isConnected,
                                         shape = CircleShape,
-                                        border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.4f)),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isConnected) ext.semanticRed.copy(alpha = 0.45f) else ext.cardBorder
+                                        ),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = ext.semanticRed,
+                                            disabledContentColor = ext.textSecondary
+                                        ),
                                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                                     ) {
-                                        Icon(Icons.Rounded.DeleteOutline, null, tint = ext.semanticRed, modifier = Modifier.size(15.dp))
+                                        Icon(Icons.Rounded.DeleteOutline, null, modifier = Modifier.size(15.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("卸载", fontSize = 12.sp, color = ext.semanticRed, maxLines = 1)
+                                        Text("卸载", fontSize = 12.sp, maxLines = 1)
                                     }
                                 }
                             }
@@ -433,7 +598,10 @@ fun AppsScreen(
                         pendingUninstallApp = null
                         onUninstallTvApp(toUninstall)
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ext.semanticRed)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ext.buttonDanger,
+                        contentColor = Color.White
+                    )
                 ) {
                     Text("确认卸载")
                 }

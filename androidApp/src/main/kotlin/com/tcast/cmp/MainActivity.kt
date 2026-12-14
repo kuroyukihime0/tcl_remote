@@ -1,6 +1,7 @@
 package com.tcast.cmp
 
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -30,7 +31,8 @@ class MainActivity : ComponentActivity() {
     private var pendingApkCallback: ((LocalApkItem?) -> Unit)? = null
     private var backInterceptor: (() -> Boolean)? = null
     private var registeredPickerAction: (((LocalApkItem?) -> Unit) -> Unit)? = null
-    private var registeredCaptchaLauncher: ((String, (Result<String>) -> Unit) -> Unit)? = null
+    private var registeredCaptchaLauncher: ((String, (Result<String>) -> Unit) -> (() -> Unit))? = null
+    private var activeCaptchaFinish: ((Result<String>) -> Unit)? = null
 
     private val backCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -75,10 +77,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Clean stale cached APK push files on fresh app launch
-        thread(name = "TcastCacheCleanup", isDaemon = true) {
-            runCatching {
-                File(cacheDir, "apk_push").listFiles()?.forEach { it.delete() }
+        // Clean stale (>2h) cached APK push files only on fresh launch so active pushes are never deleted
+        if (savedInstanceState == null) {
+            thread(name = "TcastCacheCleanup", isDaemon = true) {
+                runCatching {
+                    val cutoff = System.currentTimeMillis() - 2L * 60L * 60L * 1000L
+                    File(cacheDir, "apk_push").listFiles()?.forEach { file ->
+                        if (file.lastModified() < cutoff) {
+                            file.delete()
+                        }
+                    }
+                }
             }
         }
 
@@ -91,21 +100,27 @@ class MainActivity : ComponentActivity() {
         registeredPickerAction = pickerAction
         AndroidPlatformHooks.apkPickerLauncher = pickerAction
 
-        val captchaAction: (String, (Result<String>) -> Unit) -> Unit = { captchaId, callback ->
+        val captchaAction: (String, (Result<String>) -> Unit) -> (() -> Unit) = { captchaId, callback ->
+            val completed = AtomicBoolean(false)
+            val finishRef: (Result<String>) -> Unit = { res ->
+                if (completed.compareAndSet(false, true)) {
+                    callback(res)
+                }
+            }
             runOnUiThread {
                 if (isFinishing || isDestroyed) {
-                    callback(Result.failure(IllegalStateException("页面已关闭，无法启动人机验证")))
+                    finishRef(Result.failure(IllegalStateException("页面已关闭，无法启动人机验证")))
                     return@runOnUiThread
                 }
-                val completed = AtomicBoolean(false)
-                fun finish(result: Result<String>) {
-                    if (completed.compareAndSet(false, true)) {
-                        callback(result)
-                    }
-                }
+                // Cancel any prior in-flight captcha session before starting a new one
+                activeCaptchaFinish?.invoke(Result.failure(CloudCaptchaCancelledException("已取消上一次人机验证")))
+                activeCaptchaFinish = finishRef
+                runCatching { Captcha.getInstance().dismissAllDialog() }
+
                 runCatching {
                     val config = CaptchaConfiguration.Builder()
                         .captchaId(captchaId)
+                        .protocol("https")
                         .listener(object : CaptchaListener {
                             override fun onCaptchaShow() = Unit
 
@@ -118,21 +133,30 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 val token = validate?.trim().orEmpty()
                                 if (token.isNotEmpty()) {
-                                    finish(Result.success(token))
+                                    if (activeCaptchaFinish === finishRef) activeCaptchaFinish = null
+                                    finishRef(Result.success(token))
                                 }
                             }
 
                             override fun onError(code: Int, msg: String?) {
                                 val detail = msg?.trim().orEmpty().ifBlank { "错误码 $code" }
-                                finish(Result.failure(IllegalStateException("易盾人机验证失败：$detail")))
+                                if (activeCaptchaFinish === finishRef) activeCaptchaFinish = null
+                                finishRef(Result.failure(IllegalStateException("易盾人机验证失败：$detail")))
                             }
 
                             override fun onClose(closeType: Captcha.CloseType?) {
-                                if (closeType == Captcha.CloseType.USER_CLOSE ||
-                                    closeType == Captcha.CloseType.TIP_CLOSE_USER ||
-                                    closeType == Captcha.CloseType.VALIDATE_QUICK_CLOSE
-                                ) {
-                                    finish(Result.failure(CloudCaptchaCancelledException("已取消人机安全验证")))
+                                if (closeType == Captcha.CloseType.TIP_CLOSE) return
+                                if (!completed.get()) {
+                                    if (activeCaptchaFinish === finishRef) activeCaptchaFinish = null
+                                    val failure = when (closeType) {
+                                        Captcha.CloseType.USER_CLOSE,
+                                        Captcha.CloseType.TIP_CLOSE_USER,
+                                        Captcha.CloseType.VALIDATE_QUICK_CLOSE ->
+                                            CloudCaptchaCancelledException("已取消人机安全验证")
+                                        else ->
+                                            IllegalStateException("易盾验证窗口已关闭，未获取到验证票据")
+                                    }
+                                    finishRef(Result.failure(failure))
                                 }
                             }
                         })
@@ -141,13 +165,24 @@ class MainActivity : ComponentActivity() {
                     captcha.init(config)
                     captcha.validate()
                 }.onFailure { err ->
-                    finish(
+                    if (activeCaptchaFinish === finishRef) activeCaptchaFinish = null
+                    finishRef(
                         Result.failure(
                             IllegalStateException("启动易盾人机验证失败：${err.message ?: err::class.simpleName}", err)
                         )
                     )
                 }
             }
+            val cancelHandle: () -> Unit = {
+                runOnUiThread {
+                    if (activeCaptchaFinish === finishRef) {
+                        activeCaptchaFinish = null
+                    }
+                    finishRef(Result.failure(CloudCaptchaCancelledException("已取消人机安全验证")))
+                    runCatching { Captcha.getInstance().dismissAllDialog() }
+                }
+            }
+            cancelHandle
         }
         registeredCaptchaLauncher = captchaAction
         AndroidPlatformHooks.yidunCaptchaLauncher = captchaAction
@@ -172,7 +207,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        runCatching { Captcha.getInstance().changeDialogLayout() }
+    }
+
     override fun onDestroy() {
+        activeCaptchaFinish?.invoke(Result.failure(CloudCaptchaCancelledException("页面已关闭")))
+        activeCaptchaFinish = null
+        runCatching {
+            Captcha.getInstance().dismissAllDialog()
+            Captcha.getInstance().destroy()
+        }
         if (AndroidPlatformHooks.apkPickerLauncher === registeredPickerAction) {
             AndroidPlatformHooks.apkPickerLauncher = null
         }

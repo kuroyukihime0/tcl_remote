@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-14
+
+### Fixed
+- **全项目深度审计修复（协议、云端状态机与并发安全）**：
+  - 修复短信验证码登录失败时提前取消 60 秒重发冷却协程、或人机验证关闭/取消导致「获取验证码」按钮永久锁死问题，并支持等待易盾验证期间一键取消；
+  - 重构云端任务与令牌刷新锁（`cloudAuthMutex` + `cloudSessionJob` + 15 秒刷新失败冷却），彻底消除登出/切号/并发自动续期竞态、操作状态 `isOperating` 卡死与协程泄漏；
+  - 局域网引擎新增 `connectionGen` / `discoveryGen` 代际号、指令队列有界缓冲与断连清空、155 文字脱敏日志、225 截屏源 IP 校验、APK 推送 MD5 优先匹配与 90 秒看门狗超时、以及协议字段 `>>` 与换行符清洗；
+  - 修复 `JvmTcastCore` / `TclCloudApiClient` 在协程取消时吞掉 `CancellationException`、`ApkManifestParser` 整数溢出与 OOM 风险、`CloudQrParser` UTF-8 截断、`videoresource` 错误码漏判、RSA 公钥互斥锁、以及预签名远程截屏 URL 误加 `tick` 参数问题。
+- **双端宿主、安全加固与 R8 / CD 工程化**：
+  - Android 端设置 `allowBackup="false"`、启用 Release R8 代码与资源缩减（附 `proguard-rules.pro` 保护协议模型/易盾 SDK/Ktor/Glide），修复易盾弹窗所有关闭态回调与屏幕旋转重建；
+  - 震动反馈改回尊重系统触控震动开关并缓存 `Vibrator` 句柄；外部 URL 打开前严格校验 `http/https` 与主机名；
+  - Desktop 端消除易盾本地验证页 JS 注入风险、补充安全响应头/4KB 限制/Origin 校验/关闭标签页 `sendBeacon` 取消，收紧 `~/.tcastdeck` 权限 `0700` 与原子凭证写入；
+  - GitHub Actions CD 收敛最小权限、支持 `requireReleaseSigning=true` 发布签名强校验与基于 SemVer 的稳定 `versionCode`；补全 macOS 本地网络描述及 Windows/Linux 安装包元数据。
+- **UI 主题暗色对比度、轮盘手势与全页面交互体验**：
+  - 新增暗色模式高对比度填充按钮语义色板（满足 WCAG AA ≥ 4.5:1）与亮色输入框清晰轮廓；移动端浅色模式下切换至深色终端页时，悬浮底栏自动切换深色胶囊外观；
+  - 重构 240dp 方向轮盘与触控手势板为单手势消费（按下首键零延迟、防 `HorizontalPager`/纵滑抢手势、断连禁连发、滑出扇区中止连发、去双击 300ms 延迟与方向高亮反馈）；
+  - 局域网电源键与云端退出登录新增二次确认弹窗；截屏预览改为三态解码（含失败提示与远程截屏点击放大）；协议控制台支持不打断上滑回看、「回到底部」悬浮胶囊、「隐藏心跳」过滤与文本长按复制；
+  - 应用管理支持本地 APK 列表移除、电视应用搜索与「隐藏系统应用」筛选；设备中心移动端默认折叠手动 IP 卡片并展示连接异常详情；远控页敏感密码/Token 不落盘至状态恢复 Bundle，新增邀请码一键复制。
+
 ## [1.5.0] - 2026-12-14
 
 ### Added
@@ -103,7 +122,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.5.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.0...develop
+[1.6.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.1...v1.3.0

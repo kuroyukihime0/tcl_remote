@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Group
@@ -56,6 +57,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -76,12 +78,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -92,6 +97,8 @@ import com.tcast.cmp.protocol.CloudSnapshotState
 import com.tcast.cmp.protocol.CloudTvDevice
 import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.TclAccountSession
+import com.tcast.cmp.protocol.isValidChinaPhone
+import com.tcast.cmp.protocol.normalizeChinaPhone
 import com.tcast.cmp.theme.AccentIconBadge
 import com.tcast.cmp.theme.DsmgrSegmentedControl
 import com.tcast.cmp.theme.SoftCard
@@ -101,12 +108,20 @@ import com.tcast.cmp.theme.TcastThemeTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+private sealed interface CloudImageDecodeState {
+    data object Decoding : CloudImageDecodeState
+    data class Decoded(val bitmap: ImageBitmap) : CloudImageDecodeState
+    data object Failed : CloudImageDecodeState
+}
+
 @Composable
 fun CloudRemoteScreen(
     cloudState: CloudRemoteUiState,
     hapticFeedbackEnabled: Boolean,
     isWide: Boolean,
     onSendSmsCode: (phone: String) -> Unit,
+    onCancelSmsCaptcha: () -> Unit = {},
+    onClearLoginError: () -> Unit = {},
     onLoginWithSmsCode: (phone: String, code: String) -> Unit,
     onLoginWithPassword: (phone: String, password: String) -> Unit,
     onImportManualSession: (accountId: String, token: String, refreshToken: String) -> Unit,
@@ -130,6 +145,8 @@ fun CloudRemoteScreen(
             cloudState = cloudState,
             isWide = isWide,
             onSendSmsCode = onSendSmsCode,
+            onCancelSmsCaptcha = onCancelSmsCaptcha,
+            onClearLoginError = onClearLoginError,
             onLoginWithSmsCode = onLoginWithSmsCode,
             onLoginWithPassword = onLoginWithPassword,
             onImportManualSession = onImportManualSession,
@@ -163,20 +180,37 @@ private fun CloudLoginView(
     cloudState: CloudRemoteUiState,
     isWide: Boolean,
     onSendSmsCode: (String) -> Unit,
+    onCancelSmsCaptcha: () -> Unit,
+    onClearLoginError: () -> Unit,
     onLoginWithSmsCode: (String, String) -> Unit,
     onLoginWithPassword: (String, String) -> Unit,
     onImportManualSession: (String, String, String) -> Unit,
     bottomPadding: Dp
 ) {
     var loginMode by rememberSaveable { mutableStateOf(0) } // 0 = 短信验证码, 1 = 密码登录
-    var phone by rememberSaveable { mutableStateOf("") }
+    var smsPhone by rememberSaveable { mutableStateOf("") }
+    var passwordAccount by rememberSaveable { mutableStateOf("") }
     var smsCode by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
-    var showPassword by rememberSaveable { mutableStateOf(false) }
+    // Keep sensitive secrets in memory only (never write raw passwords/JWTs to saved-instance bundle)
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
     var showManualImport by rememberSaveable { mutableStateOf(false) }
     var manualAccountId by rememberSaveable { mutableStateOf("") }
-    var manualToken by rememberSaveable { mutableStateOf("") }
-    var manualRefreshToken by rememberSaveable { mutableStateOf("") }
+    var manualToken by remember { mutableStateOf("") }
+    var manualRefreshToken by remember { mutableStateOf("") }
+
+    val switchLoginMode: (Int) -> Unit = { next ->
+        if (next != loginMode) {
+            if (next == 1 && passwordAccount.isBlank() && smsPhone.isNotBlank()) {
+                passwordAccount = smsPhone
+            } else if (next == 0 && smsPhone.isBlank() && passwordAccount.isNotBlank()) {
+                val normalized = normalizeChinaPhone(passwordAccount)
+                if (isValidChinaPhone(normalized)) smsPhone = normalized
+            }
+            loginMode = next
+            onClearLoginError()
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -194,9 +228,11 @@ private fun CloudLoginView(
                     Column(modifier = Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         LoginFormCard(
                             loginMode = loginMode,
-                            onLoginModeChange = { loginMode = it },
-                            phone = phone,
-                            onPhoneChange = { phone = it },
+                            onLoginModeChange = switchLoginMode,
+                            smsPhone = smsPhone,
+                            onSmsPhoneChange = { smsPhone = normalizeChinaPhone(it).take(11) },
+                            passwordAccount = passwordAccount,
+                            onPasswordAccountChange = { passwordAccount = it },
                             smsCode = smsCode,
                             onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6) },
                             password = password,
@@ -208,9 +244,10 @@ private fun CloudLoginView(
                             smsCooldownSeconds = cloudState.smsCooldownSeconds,
                             smsStatusHint = cloudState.smsStatusHint,
                             errorMessage = cloudState.loginError,
-                            onSendSmsCode = { onSendSmsCode(phone) },
-                            onSubmitSms = { onLoginWithSmsCode(phone, smsCode) },
-                            onSubmitPassword = { onLoginWithPassword(phone, password) }
+                            onSendSmsCode = { onSendSmsCode(smsPhone) },
+                            onCancelSmsCaptcha = onCancelSmsCaptcha,
+                            onSubmitSms = { onLoginWithSmsCode(smsPhone, smsCode) },
+                            onSubmitPassword = { onLoginWithPassword(passwordAccount, password) }
                         )
                         ManualTokenImportCard(
                             expanded = showManualImport,
@@ -234,9 +271,11 @@ private fun CloudLoginView(
             item {
                 LoginFormCard(
                     loginMode = loginMode,
-                    onLoginModeChange = { loginMode = it },
-                    phone = phone,
-                    onPhoneChange = { phone = it },
+                    onLoginModeChange = switchLoginMode,
+                    smsPhone = smsPhone,
+                    onSmsPhoneChange = { smsPhone = normalizeChinaPhone(it).take(11) },
+                    passwordAccount = passwordAccount,
+                    onPasswordAccountChange = { passwordAccount = it },
                     smsCode = smsCode,
                     onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6) },
                     password = password,
@@ -248,9 +287,10 @@ private fun CloudLoginView(
                     smsCooldownSeconds = cloudState.smsCooldownSeconds,
                     smsStatusHint = cloudState.smsStatusHint,
                     errorMessage = cloudState.loginError,
-                    onSendSmsCode = { onSendSmsCode(phone) },
-                    onSubmitSms = { onLoginWithSmsCode(phone, smsCode) },
-                    onSubmitPassword = { onLoginWithPassword(phone, password) }
+                    onSendSmsCode = { onSendSmsCode(smsPhone) },
+                    onCancelSmsCaptcha = onCancelSmsCaptcha,
+                    onSubmitSms = { onLoginWithSmsCode(smsPhone, smsCode) },
+                    onSubmitPassword = { onLoginWithPassword(passwordAccount, password) }
                 )
             }
             item {
@@ -278,8 +318,10 @@ private fun CloudLoginView(
 private fun LoginFormCard(
     loginMode: Int,
     onLoginModeChange: (Int) -> Unit,
-    phone: String,
-    onPhoneChange: (String) -> Unit,
+    smsPhone: String,
+    onSmsPhoneChange: (String) -> Unit,
+    passwordAccount: String,
+    onPasswordAccountChange: (String) -> Unit,
     smsCode: String,
     onSmsCodeChange: (String) -> Unit,
     password: String,
@@ -292,17 +334,18 @@ private fun LoginFormCard(
     smsStatusHint: String?,
     errorMessage: String?,
     onSendSmsCode: () -> Unit,
+    onCancelSmsCaptcha: () -> Unit,
     onSubmitSms: () -> Unit,
     onSubmitPassword: () -> Unit
 ) {
     val ext = TcastThemeTokens.colors
     val isSmsMode = loginMode == 0
-    val cleanPhoneDigits = phone.filter { it.isDigit() }
-    val canSendSms = !isSendingSmsCode && !isLoading && smsCooldownSeconds == 0 && cleanPhoneDigits.length == 11
+    val validSmsPhone = isValidChinaPhone(normalizeChinaPhone(smsPhone))
+    val canSendSms = !isSendingSmsCode && !isLoading && smsCooldownSeconds == 0 && validSmsPhone
     val canSubmit = if (isSmsMode) {
-        !isLoading && cleanPhoneDigits.length == 11 && smsCode.length >= 4
+        !isLoading && validSmsPhone && smsCode.length >= 4
     } else {
-        !isLoading && phone.isNotBlank() && password.isNotBlank()
+        !isLoading && passwordAccount.isNotBlank() && password.isNotBlank()
     }
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
@@ -324,12 +367,12 @@ private fun LoginFormCard(
         Spacer(Modifier.height(14.dp))
 
         OutlinedTextField(
-            value = phone,
+            value = if (isSmsMode) smsPhone else passwordAccount,
             onValueChange = { value ->
                 if (isSmsMode) {
-                    onPhoneChange(value.filter { it.isDigit() }.take(11))
+                    onSmsPhoneChange(value)
                 } else {
-                    onPhoneChange(value)
+                    onPasswordAccountChange(value)
                 }
             },
             label = { Text(if (isSmsMode) "中国大陆手机号 (+86)" else "手机号 / TCL 账号") },
@@ -375,7 +418,8 @@ private fun LoginFormCard(
                         width = 1.dp,
                         color = if (canSendSms) ext.primaryBlue else ext.cardBorder
                     ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                    modifier = Modifier.padding(top = 6.dp)
                 ) {
                     if (isSendingSmsCode) {
                         CircularProgressIndicator(
@@ -414,8 +458,8 @@ private fun LoginFormCard(
                         .clip(RoundedCornerShape(TcastRadii.xs))
                         .background(ext.accentCyan.copy(alpha = 0.10f))
                         .border(1.dp, ext.accentCyan.copy(alpha = 0.30f), RoundedCornerShape(TcastRadii.xs))
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.Top,
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(Icons.Rounded.Info, null, tint = ext.accentCyan, modifier = Modifier.size(16.dp))
@@ -423,8 +467,17 @@ private fun LoginFormCard(
                         text = smsStatusHint,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
-                        color = ext.accentCyan
+                        color = ext.accentCyan,
+                        modifier = Modifier.weight(1f)
                     )
+                    if (isSendingSmsCode) {
+                        TextButton(
+                            onClick = onCancelSmsCaptcha,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text("取消", fontSize = 12.sp, color = ext.semanticRed, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
         } else {
@@ -483,7 +536,10 @@ private fun LoginFormCard(
             onClick = { if (isSmsMode) onSubmitSms() else onSubmitPassword() },
             enabled = canSubmit,
             shape = CircleShape,
-            colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ext.buttonPrimary,
+                contentColor = Color.White
+            ),
             contentPadding = PaddingValues(vertical = 12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -491,7 +547,7 @@ private fun LoginFormCard(
                 CircularProgressIndicator(
                     modifier = Modifier.size(18.dp),
                     strokeWidth = 2.dp,
-                    color = Color.White
+                    color = LocalContentColor.current
                 )
                 Spacer(Modifier.width(8.dp))
                 Text("正在加密登录...", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
@@ -584,14 +640,19 @@ private fun ManualTokenImportCard(
                     shape = RoundedCornerShape(TcastRadii.sm),
                     modifier = Modifier.fillMaxWidth()
                 )
+                val canImport = !isLoading && accountId.isNotBlank() && token.isNotBlank()
                 OutlinedButton(
                     onClick = onImport,
-                    enabled = !isLoading && accountId.isNotBlank() && token.isNotBlank(),
+                    enabled = canImport,
                     shape = CircleShape,
-                    border = BorderStroke(1.dp, ext.accentCyan),
+                    border = BorderStroke(1.dp, if (canImport) ext.accentCyan else ext.cardBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = ext.accentCyan,
+                        disabledContentColor = ext.textSecondary
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("导入并保存凭证", color = ext.accentCyan, fontWeight = FontWeight.SemiBold)
+                    Text("导入并保存凭证", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -651,6 +712,7 @@ private fun CloudLoggedInView(
 ) {
     var selectedSubTab by rememberSaveable { mutableStateOf(0) }
     var showPowerOffConfirm by remember { mutableStateOf(false) }
+    var showLogoutConfirm by remember { mutableStateOf(false) }
     var pendingRemoveDevice by remember { mutableStateOf<CloudTvDevice?>(null) }
 
     val session = cloudState.session ?: return
@@ -675,7 +737,9 @@ private fun CloudLoggedInView(
         }
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = bottomPadding + 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -684,7 +748,7 @@ private fun CloudLoggedInView(
                     session = session,
                     isBusy = cloudState.isOperating,
                     onRefreshSession = onRefreshSession,
-                    onLogout = onLogout
+                    onLogout = { showLogoutConfirm = true }
                 )
             }
 
@@ -801,13 +865,43 @@ private fun CloudLoggedInView(
                         triggerHaptic(HapticKind.Strong)
                         onRemotePowerOff()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = TcastThemeTokens.colors.semanticRed)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TcastThemeTokens.colors.buttonDanger,
+                        contentColor = Color.White
+                    )
                 ) {
                     Text("确认关机")
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showPowerOffConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    if (showLogoutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLogoutConfirm = false },
+            title = { Text("确认退出 TCL 账号？", fontWeight = FontWeight.Bold) },
+            text = { Text("将退出当前账号（${session.displayName}）并清除本地保存的登录凭证。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLogoutConfirm = false
+                        onLogout()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TcastThemeTokens.colors.buttonDanger,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("确认退出")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogoutConfirm = false }) {
                     Text("取消")
                 }
             }
@@ -826,7 +920,10 @@ private fun CloudLoggedInView(
                         pendingRemoveDevice = null
                         onRemoveTvDevice(toRemove.deviceId)
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = TcastThemeTokens.colors.semanticRed)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TcastThemeTokens.colors.buttonDanger,
+                        contentColor = Color.White
+                    )
                 ) {
                     Text("确认解绑")
                 }
@@ -852,13 +949,13 @@ private fun AccountBannerCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             AccentIconBadge(
                 icon = Icons.Rounded.AccountCircle,
                 tint = ext.semanticViolet,
-                size = 42.dp,
-                iconSize = 24.dp
+                size = 40.dp,
+                iconSize = 22.dp
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -880,11 +977,12 @@ private fun AccountBannerCard(
             }
             IconButton(
                 onClick = onRefreshSession,
-                enabled = !isBusy
+                enabled = !isBusy,
+                modifier = Modifier.size(38.dp)
             ) {
                 if (isBusy) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         strokeWidth = 2.dp,
                         color = ext.primaryBlue
                     )
@@ -892,7 +990,8 @@ private fun AccountBannerCard(
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "刷新登录凭证",
-                        tint = ext.primaryBlue
+                        tint = ext.primaryBlue,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -903,7 +1002,7 @@ private fun AccountBannerCard(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = ext.semanticRed)
             ) {
-                Icon(Icons.AutoMirrored.Rounded.Logout, null, modifier = Modifier.size(15.dp))
+                Icon(Icons.AutoMirrored.Rounded.Logout, null, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("退出", fontSize = 12.sp, maxLines = 1, softWrap = false)
             }
@@ -1062,6 +1161,7 @@ private fun SnapshotPreviewCard(
 ) {
     val ext = TcastThemeTokens.colors
     val isCapturing = snapshotState is CloudSnapshotState.Capturing
+    var showZoomDialog by remember { mutableStateOf(false) }
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1080,11 +1180,18 @@ private fun SnapshotPreviewCard(
                 onClick = onCaptureSnapshot,
                 enabled = device != null && device.isOnline && !isCapturing,
                 shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ext.buttonPrimary,
+                    contentColor = Color.White
+                ),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
             ) {
                 if (isCapturing) {
-                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = LocalContentColor.current
+                    )
                     Spacer(Modifier.width(6.dp))
                     Text("截屏中", fontSize = 12.sp, maxLines = 1, softWrap = false)
                 } else {
@@ -1122,7 +1229,8 @@ private fun SnapshotPreviewCard(
                             else if (!device.isOnline) "电视当前离线，上线后可获取实时画面"
                             else "点击「立即截屏」远程预览电视画面",
                             fontSize = 12.sp,
-                            color = Color(0xFF94A3B8)
+                            color = Color(0xFF94A3B8),
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -1137,7 +1245,8 @@ private fun SnapshotPreviewCard(
                             text = if (snapshotState.attempt == 0) "已下发截屏指令，等待电视响应..."
                             else "正在拉取电视截屏（第 ${snapshotState.attempt}/${snapshotState.maxAttempts} 次轮询）...",
                             fontSize = 12.sp,
-                            color = Color(0xFFCBD5E1)
+                            color = Color(0xFFCBD5E1),
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -1151,26 +1260,79 @@ private fun SnapshotPreviewCard(
                         Text(
                             text = snapshotState.message,
                             fontSize = 12.sp,
-                            color = Color(0xFFFCA5A5)
+                            color = Color(0xFFFCA5A5),
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
                 is CloudSnapshotState.Loaded -> {
-                    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = snapshotState.imageBytes) {
-                        value = withContext(Dispatchers.Default) {
+                    val decodeState by produceState<CloudImageDecodeState>(
+                        initialValue = CloudImageDecodeState.Decoding,
+                        key1 = snapshotState.imageBytes
+                    ) {
+                        val bmp = withContext(Dispatchers.Default) {
                             PlatformBridge.decodeImageBitmap(snapshotState.imageBytes)
                         }
+                        value = if (bmp != null) CloudImageDecodeState.Decoded(bmp) else CloudImageDecodeState.Failed
                     }
-                    val decoded = bitmap
-                    if (decoded != null) {
-                        Image(
-                            bitmap = decoded,
-                            contentDescription = "电视远程截屏",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        CircularProgressIndicator(color = ext.accentCyan, strokeWidth = 2.dp)
+                    when (val ds = decodeState) {
+                        CloudImageDecodeState.Decoding -> {
+                            CircularProgressIndicator(color = ext.accentCyan, strokeWidth = 2.dp)
+                        }
+                        is CloudImageDecodeState.Decoded -> {
+                            Image(
+                                bitmap = ds.bitmap,
+                                contentDescription = "电视远程截屏（点击查看大图）",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clickable { showZoomDialog = true }
+                            )
+                            if (showZoomDialog) {
+                                AlertDialog(
+                                    onDismissRequest = { showZoomDialog = false },
+                                    title = { Text("远程截屏大图 (${snapshotState.capturedAtText})", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                                    text = {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(16f / 9f)
+                                                .clip(RoundedCornerShape(TcastRadii.sm))
+                                                .background(ext.terminalCanvas),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Image(
+                                                bitmap = ds.bitmap,
+                                                contentDescription = "电视远程截屏大图",
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(onClick = { showZoomDialog = false }) { Text("关闭") }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = { onOpenUrl(snapshotState.imageUrl) }) { Text("浏览器打开原图") }
+                                    }
+                                )
+                            }
+                        }
+                        CloudImageDecodeState.Failed -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(16.dp)
+                            ) {
+                                Icon(Icons.Rounded.ErrorOutline, null, tint = ext.semanticRed, modifier = Modifier.size(26.dp))
+                                Text(
+                                    text = "截屏图片解码失败，请点击下方「原图」在浏览器中查看",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFFCA5A5),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1212,7 +1374,8 @@ private fun CloudActionsCard(
     onRemotePlayUrl: (String) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
-    var videoUrl by remember { mutableStateOf("") }
+    var videoUrl by rememberSaveable { mutableStateOf("") }
+    val canPlay = device != null && device.isOnline && videoUrl.isNotBlank() && !isOperating
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         CloudSectionHeader(
@@ -1252,7 +1415,10 @@ private fun CloudActionsCard(
                 onClick = onRequestPowerOff,
                 enabled = device != null && device.isOnline && !isOperating,
                 shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = ext.semanticRed),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ext.buttonDanger,
+                    contentColor = Color.White
+                ),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
             ) {
                 Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(16.dp))
@@ -1280,14 +1446,24 @@ private fun CloudActionsCard(
                 onValueChange = { videoUrl = it },
                 placeholder = { Text("输入 http(s):// 视频或点播链接", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Send
+                ),
+                keyboardActions = KeyboardActions(
+                    onSend = { if (canPlay) onRemotePlayUrl(videoUrl) }
+                ),
                 shape = RoundedCornerShape(TcastRadii.sm),
                 modifier = Modifier.weight(1f)
             )
             Button(
                 onClick = { onRemotePlayUrl(videoUrl) },
-                enabled = device != null && device.isOnline && videoUrl.isNotBlank() && !isOperating,
+                enabled = canPlay,
                 shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ext.buttonPrimary,
+                    contentColor = Color.White
+                ),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
             ) {
                 Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
@@ -1305,8 +1481,10 @@ private fun BindAndInviteCard(
     onAcceptInvite: (String) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
-    var qrOrDeviceId by remember { mutableStateOf("") }
-    var inviteCodeInput by remember { mutableStateOf("") }
+    var qrOrDeviceId by rememberSaveable { mutableStateOf("") }
+    var inviteCodeInput by rememberSaveable { mutableStateOf("") }
+    val canBind = qrOrDeviceId.isNotBlank() && !isOperating
+    val canJoin = inviteCodeInput.isNotBlank() && !isOperating
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         CloudSectionHeader(
@@ -1341,14 +1519,19 @@ private fun BindAndInviteCard(
                 onValueChange = { qrOrDeviceId = it },
                 placeholder = { Text("粘贴二维码 URL 或 deviceId", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (canBind) onBindTvDevice(qrOrDeviceId) }),
                 shape = RoundedCornerShape(TcastRadii.sm),
                 modifier = Modifier.weight(1f)
             )
             Button(
                 onClick = { onBindTvDevice(qrOrDeviceId) },
-                enabled = qrOrDeviceId.isNotBlank() && !isOperating,
+                enabled = canBind,
                 shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ext.buttonPrimary,
+                    contentColor = Color.White
+                ),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
             ) {
                 Icon(Icons.Rounded.AddLink, null, modifier = Modifier.size(16.dp))
@@ -1376,17 +1559,23 @@ private fun BindAndInviteCard(
                 onValueChange = { inviteCodeInput = it },
                 placeholder = { Text("输入家庭邀请码") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (canJoin) onAcceptInvite(inviteCodeInput) }),
                 shape = RoundedCornerShape(TcastRadii.sm),
                 modifier = Modifier.weight(1f)
             )
             OutlinedButton(
                 onClick = { onAcceptInvite(inviteCodeInput) },
-                enabled = inviteCodeInput.isNotBlank() && !isOperating,
+                enabled = canJoin,
                 shape = CircleShape,
-                border = BorderStroke(1.dp, ext.accentCyan),
+                border = BorderStroke(1.dp, if (canJoin) ext.accentCyan else ext.cardBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = ext.accentCyan,
+                    disabledContentColor = ext.textSecondary
+                ),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
             ) {
-                Text("加入", fontSize = 13.sp, color = ext.accentCyan, maxLines = 1, softWrap = false)
+                Text("加入", fontSize = 13.sp, maxLines = 1, softWrap = false)
             }
         }
     }
@@ -1401,8 +1590,10 @@ private fun FamilyManagementCard(
     onRequestRemoveDevice: (CloudTvDevice) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
+    val clipboard = LocalClipboardManager.current
     val family = cloudState.familyInfo
-    var familyNameInput by remember { mutableStateOf(family?.name.orEmpty()) }
+    var familyNameInput by rememberSaveable { mutableStateOf(family?.name.orEmpty()) }
+    var copiedInviteCode by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(family?.name) {
         familyNameInput = family?.name.orEmpty()
     }
@@ -1455,6 +1646,14 @@ private fun FamilyManagementCard(
                 onValueChange = { familyNameInput = it },
                 label = { Text("家庭名称") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (familyNameInput.isNotBlank() && !cloudState.isOperating) {
+                            onUpdateFamilyName(familyNameInput)
+                        }
+                    }
+                ),
                 shape = RoundedCornerShape(TcastRadii.sm),
                 modifier = Modifier.weight(1f)
             )
@@ -1463,7 +1662,8 @@ private fun FamilyManagementCard(
                 enabled = familyNameInput.isNotBlank() && !cloudState.isOperating,
                 shape = CircleShape,
                 border = BorderStroke(1.dp, ext.cardBorder),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier.padding(top = 6.dp)
             ) {
                 Text("改名", fontSize = 13.sp, maxLines = 1, softWrap = false)
             }
@@ -1473,24 +1673,32 @@ private fun FamilyManagementCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
                 text = "分享给家人共同远控",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = ext.textPrimary
+                color = ext.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
+            val canCreateInvite = !cloudState.isOperating
             OutlinedButton(
                 onClick = onCreateInvite,
-                enabled = !cloudState.isOperating,
+                enabled = canCreateInvite,
                 shape = CircleShape,
-                border = BorderStroke(1.dp, ext.primaryBlue),
+                border = BorderStroke(1.dp, if (canCreateInvite) ext.primaryBlue else ext.cardBorder),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = ext.primaryBlue,
+                    disabledContentColor = ext.textSecondary
+                ),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                Icon(Icons.Rounded.Share, null, tint = ext.primaryBlue, modifier = Modifier.size(15.dp))
+                Icon(Icons.Rounded.Share, null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(5.dp))
-                Text("生成邀请码", fontSize = 12.sp, color = ext.primaryBlue, maxLines = 1, softWrap = false)
+                Text("生成邀请码", fontSize = 12.sp, maxLines = 1, softWrap = false)
             }
         }
 
@@ -1504,10 +1712,19 @@ private fun FamilyManagementCard(
                     .background(ext.primaryBlue.copy(alpha = ext.accentBadgeAlpha))
                     .padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("当前家庭邀请码", fontSize = 11.sp, color = ext.textSecondary)
+                    Text(
+                        text = buildString {
+                            append("当前家庭邀请码")
+                            if (invite.expiredIn.isNotBlank()) append(" · ${formatInviteExpiry(invite.expiredIn)}")
+                        },
+                        fontSize = 11.sp,
+                        color = ext.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Text(
                         text = invite.code,
                         fontSize = 18.sp,
@@ -1516,11 +1733,23 @@ private fun FamilyManagementCard(
                         color = ext.primaryBlue
                     )
                 }
-                if (invite.expiredIn.isNotBlank()) {
-                    StatusPill(
-                        label = formatInviteExpiry(invite.expiredIn),
-                        tint = ext.primaryBlue,
-                        leadingDot = false
+                OutlinedButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(invite.code))
+                        copiedInviteCode = invite.code
+                    },
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.45f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, null, tint = ext.primaryBlue, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (copiedInviteCode == invite.code) "已复制" else "复制",
+                        fontSize = 12.sp,
+                        color = ext.primaryBlue,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }

@@ -32,6 +32,11 @@ data class DsmgrExtendedColors(
     val primaryBlue: Color,
     val accentCyan: Color,
     val accentPurple: Color,
+    val buttonPrimary: Color,
+    val buttonCyan: Color,
+    val buttonAmber: Color,
+    val buttonPurple: Color,
+    val buttonDanger: Color,
     val semanticGreen: Color,
     val semanticAmber: Color,
     val semanticSky: Color,
@@ -58,6 +63,11 @@ private val LightExtendedColors = DsmgrExtendedColors(
     primaryBlue = Color(0xFF1D4ED8),
     accentCyan = Color(0xFF0E7490),
     accentPurple = Color(0xFF6D28D9),
+    buttonPrimary = Color(0xFF1D4ED8),
+    buttonCyan = Color(0xFF0E7490),
+    buttonAmber = Color(0xFFB45309),
+    buttonPurple = Color(0xFF6D28D9),
+    buttonDanger = Color(0xFFDC2626),
     semanticGreen = Color(0xFF059669),
     semanticAmber = Color(0xFFD97706),
     semanticSky = Color(0xFF0284C7),
@@ -84,6 +94,12 @@ private val DarkExtendedColors = DsmgrExtendedColors(
     primaryBlue = Color(0xFF60A5FA),
     accentCyan = Color(0xFF22D3EE),
     accentPurple = Color(0xFFA78BFA),
+    // High-contrast filled button surfaces in dark mode (WCAG AA >= 4.5:1 with white text)
+    buttonPrimary = Color(0xFF2563EB),
+    buttonCyan = Color(0xFF0E7490),
+    buttonAmber = Color(0xFFB45309),
+    buttonPurple = Color(0xFF7C3AED),
+    buttonDanger = Color(0xFFDC2626),
     semanticGreen = Color(0xFF34D399),
     semanticAmber = Color(0xFFFBBF24),
     semanticSky = Color(0xFF38BDF8),
@@ -115,7 +131,7 @@ private val LightColorScheme = lightColorScheme(
     onSurface = Color(0xFF0F172A),
     surfaceVariant = Color(0xFFEEF3FB),
     onSurfaceVariant = Color(0xFF475569),
-    outline = Color(0xFFE7EEF8)
+    outline = Color(0xFFCBD5E1)
 )
 
 private val DarkColorScheme = darkColorScheme(

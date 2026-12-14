@@ -13,10 +13,12 @@ import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -25,6 +27,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -49,7 +52,12 @@ actual object PlatformBridge {
     actual val isDesktop: Boolean = true
 
     private val configDir: File by lazy {
-        File(System.getProperty("user.home"), ".tcastdeck").apply { mkdirs() }
+        File(System.getProperty("user.home"), ".tcastdeck").apply {
+            mkdirs()
+            runCatching {
+                Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rwx------"))
+            }
+        }
     }
 
     private val storeFile: File by lazy {
@@ -92,8 +100,15 @@ actual object PlatformBridge {
         networkInfo: NetworkInfo,
         onDeviceFound: (TcastDevice) -> Unit,
         onDeviceOffline: (String) -> Unit,
-        onLog: (String) -> Unit
-    ): DiscoverySession = JvmTcastCore.startUdpDiscovery(networkInfo, onDeviceFound, onDeviceOffline, onLog)
+        onLog: (String) -> Unit,
+        onStopped: (() -> Unit)?
+    ): DiscoverySession = JvmTcastCore.startUdpDiscovery(
+        networkInfo = networkInfo,
+        onDeviceFound = onDeviceFound,
+        onDeviceOffline = onDeviceOffline,
+        onLog = onLog,
+        onStopCallback = onStopped
+    )
 
     actual suspend fun connectTcp(
         ip: String,
@@ -108,25 +123,31 @@ actual object PlatformBridge {
     actual fun pickLocalApk(onSelected: (LocalApkItem?) -> Unit) {
         SwingUtilities.invokeLater {
             val dialog = FileDialog(null as Frame?, "选择要推送到电视的 APK 文件", FileDialog.LOAD)
-            dialog.setFilenameFilter { _, name -> name.endsWith(".apk", ignoreCase = true) }
-            dialog.isVisible = true
-            val dir = dialog.directory
-            val file = dialog.file
-            if (dir != null && file != null) {
-                val chosen = File(dir, file)
-                if (chosen.exists() && chosen.isFile) {
-                    thread(name = "TcastApkInspect", isDaemon = true) {
-                        val item = if (JvmTcastCore.isValidApkFile(chosen)) {
-                            JvmTcastCore.buildLocalApkItem(chosen)
-                        } else {
-                            null
+            try {
+                dialog.setFilenameFilter { _, name -> name.endsWith(".apk", ignoreCase = true) }
+                dialog.isVisible = true
+                val dir = dialog.directory
+                val file = dialog.file
+                if (dir != null && file != null) {
+                    val chosen = File(dir, file)
+                    if (chosen.exists() && chosen.isFile) {
+                        thread(name = "TcastApkInspect", isDaemon = true) {
+                            val item = if (JvmTcastCore.isValidApkFile(chosen)) {
+                                JvmTcastCore.buildLocalApkItem(chosen)
+                            } else {
+                                null
+                            }
+                            onSelected(item)
                         }
-                        onSelected(item)
+                        return@invokeLater
                     }
-                    return@invokeLater
                 }
+                thread(name = "TcastApkCancel", isDaemon = true) {
+                    onSelected(null)
+                }
+            } finally {
+                runCatching { dialog.dispose() }
             }
-            onSelected(null)
         }
     }
 
@@ -201,16 +222,22 @@ actual object PlatformBridge {
     }
 
     actual fun openUrl(url: String): Boolean {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+            return false
+        }
+        val safeUrl = uri.toASCIIString()
         return runCatching {
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(URI(url))
+                Desktop.getDesktop().browse(uri)
                 return true
             }
             val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
             val cmd = when {
-                os.contains("mac") -> listOf("open", url)
-                os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
-                else -> listOf("xdg-open", url)
+                os.contains("mac") -> listOf("open", "--", safeUrl)
+                os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", safeUrl)
+                else -> listOf("xdg-open", "--", safeUrl)
             }
             ProcessBuilder(cmd).start()
             true
@@ -235,28 +262,45 @@ actual object PlatformBridge {
     }
 
     private fun storeCloudProps(props: Properties) {
-        runCatching {
-            val tmpFile = File(configDir, "cloud_account.properties.tmp")
+        val tmpFile = File(configDir, "cloud_account.${UUID.randomUUID()}.tmp")
+        val tmpPath = tmpFile.toPath()
+        try {
+            val createdPosix = runCatching {
+                Files.createFile(
+                    tmpPath,
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+                )
+                true
+            }.getOrDefault(false)
+            if (!createdPosix && !tmpFile.exists()) {
+                tmpFile.createNewFile()
+            }
             tmpFile.outputStream().use { props.store(it, "TcastDeck TCL Cloud Account") }
-            runCatching {
-                Files.setPosixFilePermissions(
-                    tmpFile.toPath(),
-                    PosixFilePermissions.fromString("rw-------")
+            try {
+                Files.move(
+                    tmpPath,
+                    cloudAccountFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: Throwable) {
+                Files.move(
+                    tmpPath,
+                    cloudAccountFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
                 )
             }
-            Files.move(
-                tmpFile.toPath(),
-                cloudAccountFile.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE
-            )
-        }.onFailure {
+        } catch (_: Throwable) {
             runCatching {
                 cloudAccountFile.outputStream().use { props.store(it, "TcastDeck TCL Cloud Account") }
                 Files.setPosixFilePermissions(
                     cloudAccountFile.toPath(),
                     PosixFilePermissions.fromString("rw-------")
                 )
+            }
+        } finally {
+            runCatching {
+                if (tmpFile.exists()) tmpFile.delete()
             }
         }
     }
@@ -320,9 +364,13 @@ actual object PlatformBridge {
     }
 
     actual suspend fun requestYiDunCaptcha(captchaId: String): Result<String> = withContext(Dispatchers.IO) {
+        if (!Regex("^[A-Za-z0-9_-]{8,64}$").matches(captchaId)) {
+            return@withContext Result.failure(IllegalArgumentException("非法的易盾 Captcha ID"))
+        }
         val nonce = UUID.randomUUID().toString().replace("-", "")
         val resultDeferred = CompletableDeferred<Result<String>>()
         val htmlPage = buildDesktopYiDunHtml(captchaId = captchaId, nonce = nonce)
+        var expectedOrigin = ""
 
         val server = runCatching {
             embeddedServer(CIO, host = "127.0.0.1", port = 0) {
@@ -333,10 +381,32 @@ actual object PlatformBridge {
                             call.respondText("Invalid captcha session", status = HttpStatusCode.Forbidden)
                             return@get
                         }
+                        call.response.header(HttpHeaders.CacheControl, "no-store")
+                        call.response.header("X-Content-Type-Options", "nosniff")
+                        call.response.header("X-Frame-Options", "DENY")
                         call.respondText(htmlPage, ContentType.Text.Html.withParameter("charset", "utf-8"))
                     }
                     post("/callback") {
+                        call.response.header(HttpHeaders.CacheControl, "no-store")
+                        if (resultDeferred.isCompleted) {
+                            call.respondText("Gone", status = HttpStatusCode.Gone)
+                            return@post
+                        }
+                        val origin = call.request.headers[HttpHeaders.Origin].orEmpty()
+                        if (origin.isNotEmpty() && expectedOrigin.isNotEmpty() && origin != expectedOrigin) {
+                            call.respondText("Forbidden origin", status = HttpStatusCode.Forbidden)
+                            return@post
+                        }
+                        val contentLength = call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                        if (contentLength != null && contentLength > 4096L) {
+                            call.respondText("Payload too large", status = HttpStatusCode.PayloadTooLarge)
+                            return@post
+                        }
                         val body = runCatching { call.receiveText() }.getOrDefault("")
+                        if (body.length > 4096) {
+                            call.respondText("Payload too large", status = HttpStatusCode.PayloadTooLarge)
+                            return@post
+                        }
                         val obj = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
                         val reqNonce = (obj?.get("nonce") as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
                         if (reqNonce != nonce) {
@@ -374,10 +444,11 @@ actual object PlatformBridge {
         try {
             val boundPort = server.engine.resolvedConnectors().firstOrNull()?.port
                 ?: return@withContext Result.failure(IllegalStateException("本地验证服务未分配有效端口"))
-            val url = "http://127.0.0.1:$boundPort/captcha?nonce=$nonce"
+            expectedOrigin = "http://127.0.0.1:$boundPort"
+            val url = "$expectedOrigin/captcha?nonce=$nonce"
             val opened = openUrl(url)
             if (!opened) {
-                return@withContext Result.failure(IllegalStateException("无法自动打开系统浏览器，请手动访问 $url 完成验证"))
+                return@withContext Result.failure(IllegalStateException("无法自动拉起系统浏览器进行人机验证，请检查默认浏览器配置"))
             }
             withTimeoutOrNull(180_000L) {
                 resultDeferred.await()
@@ -391,11 +462,14 @@ actual object PlatformBridge {
 
     private fun buildDesktopYiDunHtml(captchaId: String, nonce: String): String {
         val minuteStamp = System.currentTimeMillis() / 60_000L
+        val safeNonceJs = Json.encodeToString(nonce)
+        val safeCaptchaIdJs = Json.encodeToString(captchaId)
         return """
             <!DOCTYPE html>
             <html lang="zh-CN">
             <head>
               <meta charset="UTF-8" />
+              <meta name="referrer" content="no-referrer" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0" />
               <title>TcastDeck · 网易易盾安全验证</title>
               <script src="https://cstaticdun.126.net/load.min.js?t=$minuteStamp"></script>
@@ -454,15 +528,15 @@ actual object PlatformBridge {
               <div class="card">
                 <div class="badge">TcastDeck · TCL 账号登录</div>
                 <h1>请完成安全滑块验证</h1>
-                <p class="sub">验证通过后将自动发送短信验证码，无需手动复制任何内容。</p>
+                <p class="sub">验证通过后将自动发送短信验证码，直接关闭此标签页也会自动取消。</p>
                 <div id="captcha">正在加载网易易盾验证码...</div>
                 <div id="status" class="status"></div>
                 <button id="cancelBtn" class="btn" type="button">取消验证</button>
               </div>
               <script>
                 (function () {
-                  var nonce = "$nonce";
-                  var captchaId = "$captchaId";
+                  var nonce = $safeNonceJs;
+                  var captchaId = $safeCaptchaIdJs;
                   var submitted = false;
                   var statusEl = document.getElementById("status");
                   var cancelBtn = document.getElementById("cancelBtn");
@@ -481,6 +555,18 @@ actual object PlatformBridge {
                       if (onDone) onDone();
                     });
                   }
+
+                  function notifyCancelBeacon() {
+                    if (submitted) return;
+                    submitted = true;
+                    var data = JSON.stringify({ nonce: nonce, cancelled: true });
+                    if (navigator.sendBeacon) {
+                      navigator.sendBeacon("/callback", new Blob([data], { type: "application/json" }));
+                    }
+                  }
+
+                  window.addEventListener("pagehide", notifyCancelBeacon);
+                  window.addEventListener("beforeunload", notifyCancelBeacon);
 
                   cancelBtn.addEventListener("click", function () {
                     statusEl.textContent = "已取消验证，可关闭此标签页。";
