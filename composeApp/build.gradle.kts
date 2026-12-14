@@ -14,7 +14,7 @@ val resolvedAppVersion = (findProperty("appVersion") as String?)
     ?.removePrefix("v")
     ?.ifBlank { null }
     ?: (findProperty("app.version") as String?)
-    ?: "1.2.1"
+    ?: "1.3.0"
 
 val generatedMetaDir = layout.buildDirectory.dir("generated/tcastMeta/kotlin")
 
@@ -178,7 +178,7 @@ compose.desktop {
             // Include jdk.crypto.ec, jdk.unsupported, java.management, etc. for HTTPS & Ktor CIO
             includeAllModules = true
             val rawVer = resolvedAppVersion.substringBefore("-")
-            packageVersion = rawVer.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) } ?: "1.2.1"
+            packageVersion = rawVer.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) } ?: "1.3.0"
 
             macOS {
                 bundleID = "com.tcast.cmp"
