@@ -46,6 +46,7 @@ data class TcastUiState(
     val logs: List<TerminalLogEntry> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val updateState: UpdateCheckState = UpdateCheckState.Idle,
+    val updateDownloadState: AppUpdateDownloadState = AppUpdateDownloadState.Idle,
     val cloud: CloudRemoteUiState = CloudRemoteUiState(),
     val lanSnapshotPreview: LanSnapshotPreview? = null,
     val toastEvent: ToastEvent? = null
@@ -80,6 +81,7 @@ class TcastController {
     private var familyRefreshJob: Job? = null
     private var smsSendJob: Job? = null
     private var smsCooldownJob: Job? = null
+    private var updateDownloadJob: Job? = null
     private val apkPushJobsMutex = Mutex()
     private val apkPushTimeoutJobs = mutableMapOf<String, Job>()
 
@@ -89,6 +91,7 @@ class TcastController {
     private val discoveryGen = MutableStateFlow(0L)
     private val smsSendSeq = MutableStateFlow(0L)
     private val familyRefreshSeq = MutableStateFlow(0L)
+    private val updateDownloadSeq = MutableStateFlow(0L)
     @Volatile
     private var negotiatedCryptoMode: CryptoMode = CryptoMode.Plain
     @Volatile
@@ -1135,12 +1138,20 @@ class TcastController {
                 }
                 val cmp = VersionComparator.compare(release.versionName, AppBuildInfo.VERSION_NAME)
                 if (cmp > 0) {
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        val nextDownload = when (val dl = state.updateDownloadState) {
+                            is AppUpdateDownloadState.ReadyToInstall ->
+                                if (dl.tagName == release.tagName) dl else AppUpdateDownloadState.Idle
+                            is AppUpdateDownloadState.Failed ->
+                                if (dl.tagName == release.tagName) dl else AppUpdateDownloadState.Idle
+                            else -> dl
+                        }
+                        state.copy(
                             updateState = UpdateCheckState.UpdateAvailable(
                                 currentVersion = AppBuildInfo.VERSION_NAME,
                                 latest = release
-                            )
+                            ),
+                            updateDownloadState = nextDownload
                         )
                     }
                     emitToast("发现新版本 ${release.tagName}")
@@ -1150,12 +1161,18 @@ class TcastController {
                         "asset=${release.assetName.ifBlank { "Release 页面" }}"
                     )
                 } else {
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        val nextDownload = when (state.updateDownloadState) {
+                            is AppUpdateDownloadState.Downloading,
+                            is AppUpdateDownloadState.Verifying -> state.updateDownloadState
+                            else -> AppUpdateDownloadState.Idle
+                        }
+                        state.copy(
                             updateState = UpdateCheckState.UpToDate(
                                 currentVersion = AppBuildInfo.VERSION_NAME,
                                 latest = release
-                            )
+                            ),
+                            updateDownloadState = nextDownload
                         )
                     }
                     emitToast("当前已是最新版本 (v${AppBuildInfo.VERSION_NAME})")
@@ -1166,6 +1183,197 @@ class TcastController {
                 _uiState.update { it.copy(updateState = UpdateCheckState.Error(msg)) }
                 emitToast("检查更新失败：$msg")
                 appendLog(LogDirection.ERR, "检查更新失败", msg)
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val available = _uiState.value.updateState as? UpdateCheckState.UpdateAvailable ?: return
+        val release = available.latest
+        if (!PlatformBridge.supportsInAppUpdate || !release.assetName.endsWith(".apk", ignoreCase = true)) {
+            openExternalUrl(release.downloadUrl)
+            return
+        }
+        when (val currentDl = _uiState.value.updateDownloadState) {
+            is AppUpdateDownloadState.Downloading,
+            is AppUpdateDownloadState.Verifying -> return
+            is AppUpdateDownloadState.ReadyToInstall -> {
+                if (currentDl.tagName == release.tagName) {
+                    installDownloadedUpdate()
+                    return
+                }
+            }
+            else -> Unit
+        }
+
+        val seq = updateDownloadSeq.updateAndGet { it + 1L }
+        updateDownloadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                updateDownloadState = AppUpdateDownloadState.Downloading(
+                    tagName = release.tagName,
+                    downloadedBytes = 0L,
+                    totalBytes = release.assetSizeBytes
+                )
+            )
+        }
+        appendLog(
+            LogDirection.SYS,
+            "开始下载应用更新 ${release.tagName}",
+            release.assetName
+        )
+
+        updateDownloadJob = scope.launch {
+            var latestDownloadedBytes = release.assetSizeBytes
+            val result = try {
+                PlatformBridge.downloadAppUpdate(
+                    downloadUrl = release.downloadUrl,
+                    fileName = release.assetName,
+                    expectedSizeBytes = release.assetSizeBytes,
+                    sha256Url = release.sha256Url,
+                    onProgress = { downloaded, total ->
+                        latestDownloadedBytes = downloaded
+                        if (updateDownloadSeq.value == seq) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    updateDownloadState = AppUpdateDownloadState.Downloading(
+                                        tagName = release.tagName,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = total
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    onVerifying = {
+                        if (updateDownloadSeq.value == seq) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    updateDownloadState = AppUpdateDownloadState.Verifying(release.tagName)
+                                )
+                            }
+                        }
+                    }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+
+            if (updateDownloadSeq.value != seq) return@launch
+
+            result.onSuccess { filePath ->
+                _uiState.update {
+                    it.copy(
+                        updateDownloadState = AppUpdateDownloadState.ReadyToInstall(
+                            tagName = release.tagName,
+                            filePath = filePath,
+                            fileSizeBytes = latestDownloadedBytes
+                        )
+                    )
+                }
+                appendLog(LogDirection.SYS, "更新安装包下载并校验完成", release.assetName)
+                triggerApkInstall(release.tagName, filePath, latestDownloadedBytes)
+            }.onFailure { err ->
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "下载更新失败，请检查网络连接"
+                _uiState.update {
+                    it.copy(
+                        updateDownloadState = AppUpdateDownloadState.Failed(
+                            tagName = release.tagName,
+                            message = msg
+                        )
+                    )
+                }
+                emitToast("更新下载失败：$msg")
+                appendLog(LogDirection.ERR, "更新下载失败", msg)
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        val current = _uiState.value.updateDownloadState
+        if (current !is AppUpdateDownloadState.Downloading && current !is AppUpdateDownloadState.Verifying) return
+        updateDownloadSeq.update { it + 1L }
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _uiState.update { it.copy(updateDownloadState = AppUpdateDownloadState.Idle) }
+        emitToast("已取消更新下载")
+        appendLog(LogDirection.SYS, "已取消应用更新下载")
+    }
+
+    fun installDownloadedUpdate() {
+        val ready = _uiState.value.updateDownloadState as? AppUpdateDownloadState.ReadyToInstall ?: return
+        triggerApkInstall(ready.tagName, ready.filePath, ready.fileSizeBytes)
+    }
+
+    private fun triggerApkInstall(tagName: String, filePath: String, fileSizeBytes: Long) {
+        val seq = updateDownloadSeq.value
+        val result = PlatformBridge.installAppUpdate(filePath) { asyncResult ->
+            if (updateDownloadSeq.value == seq) {
+                handleUpdateInstallResult(tagName, filePath, fileSizeBytes, asyncResult)
+            }
+        }
+        handleUpdateInstallResult(tagName, filePath, fileSizeBytes, result)
+    }
+
+    private fun handleUpdateInstallResult(
+        tagName: String,
+        filePath: String,
+        fileSizeBytes: Long,
+        result: UpdateInstallResult
+    ) {
+        when (result) {
+            UpdateInstallResult.Launched -> {
+                _uiState.update {
+                    it.copy(
+                        updateDownloadState = AppUpdateDownloadState.ReadyToInstall(
+                            tagName = tagName,
+                            filePath = filePath,
+                            fileSizeBytes = fileSizeBytes,
+                            permissionHint = null
+                        )
+                    )
+                }
+                emitToast("已调起系统安装器，请按提示完成更新")
+                appendLog(LogDirection.SYS, "已调起系统安装包安装器", tagName)
+            }
+            UpdateInstallResult.PermissionRequired -> {
+                _uiState.update {
+                    it.copy(
+                        updateDownloadState = AppUpdateDownloadState.ReadyToInstall(
+                            tagName = tagName,
+                            filePath = filePath,
+                            fileSizeBytes = fileSizeBytes,
+                            permissionHint = "请在系统设置中开启「允许安装未知应用」，授权返回后将自动继续安装"
+                        )
+                    )
+                }
+                emitToast("请开启「允许安装未知应用」权限以继续安装")
+                appendLog(LogDirection.SYS, "等待授予「安装未知应用」权限", tagName)
+            }
+            is UpdateInstallResult.Failed -> {
+                if (result.message.contains("未授予")) {
+                    _uiState.update {
+                        it.copy(
+                            updateDownloadState = AppUpdateDownloadState.ReadyToInstall(
+                                tagName = tagName,
+                                filePath = filePath,
+                                fileSizeBytes = fileSizeBytes,
+                                permissionHint = result.message
+                            )
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            updateDownloadState = AppUpdateDownloadState.Failed(
+                                tagName = tagName,
+                                message = result.message
+                            )
+                        )
+                    }
+                }
+                emitToast(result.message)
+                appendLog(LogDirection.ERR, "应用更新安装失败", result.message)
             }
         }
     }
@@ -2136,6 +2344,7 @@ class TcastController {
         smsSendJob?.cancel()
         smsCooldownJob?.cancel()
         tvAppsTimeoutJob?.cancel()
+        updateDownloadJob?.cancel()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)
         commandChannel.close()
