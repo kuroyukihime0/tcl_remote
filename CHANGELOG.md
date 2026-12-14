@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-14
+
+### Fixed
+- **UI 回归、手势交互与无障碍体验全面修复**：
+  - 修复协议控制台日志超出一屏后自动滚动失效回归，改用拖拽交互驱动的显式 `autoFollow` 状态，新增顶栏一键复制日志、单行局部选择与单行预设胶囊（避免软键盘挤压）；
+  - 修复触控手势板被系统打断取消时误发 `OK`/方向键与连滑高亮竞态；将 `225` 局域网截屏预览弹窗提升至 `App.kt` 全局层，在协议控制台触发截屏即可即时预览；
+  - 侧栏 `DesktopRail` 增加高度阈值（`>= 500dp`）与内部纵滑防止横屏手机底部按钮被裁切，修复 `840..975dp` 宽度下重复显示主题按钮回归，跨断点共享 `saveableStateHolder` 保持页面状态；
+  - 提升远控/设置页表单草稿至滚动容器外部并分离双子页滚动状态，防止滚动回收覆写未保存输入与切换子页滚动串扰；提亮暗黑模式输入框边框与终端时间戳对比度，完善轮盘/手势板/设备中心的 TalkBack 无障碍闭环。
+- **协议与控制器并发状态机加固**：
+  - 为 `apkPushTimeoutJobs` 补齐 `Mutex` 并发保护、移出 `StateFlow.update` 副作用、升级为每次进度刷新重置的无进展看门狗，并在断连时失败进行中推送、删除本地 APK 时同步从 Ktor 反注册；
+  - 握手失败 `failConnect()` 递增 `connectionGen` 防止排队 `onDisconnected` 覆写 `ConnectionState.Error` 并双弹 Toast；
+  - `cloudLogout()` 改为同步递增原子 `cloudSessionEpoch`、即时取消 `cloudSessionScope` 与阻塞 `HttpURLConnection` 实现弱网“秒退”；新增 `familyRefreshSeq` 防止并发刷新错乱；
+  - 局域网截屏 URL 强制纯 IPv4 校验且禁用 HTTP 重定向防 SSRF；修复 RSA 公钥在 `sendVerifyCode`/非 2xx 解密失败时未清理缓存及 `remotePlayUrl` 的 JSON 转义。
+- **双端宿主、R8 规则与 CD 流水线细节完善**：
+  - Android 易盾弹窗在屏幕旋转/切换深浅色触发 `changeDialogLayout()` 时自动忽略 SDK 产生的虚假 `USER_CLOSE` 回调，并限定 `cancelHandle` 与 `onDestroy()` 仅操作自身归属会话，防止跨会话误杀弹窗；
+  - Android APK 选择器增加主线程调度、异常兜底、`512MB` 体积上限与失败半成品缓存清理；Desktop Linux 修复 `xdg-open` 传参 `--` 必败问题并检测拉起结果；
+  - 收窄 `proguard-rules.pro` 移除无效规则，修复 `CHANGELOG.md` 构建期摘要被缩进子项截断问题，CD 补充 `target_commitish`、十进制 `VERSION_CODE` 与安全 `SHA256SUMS.txt` 生成。
+
 ## [1.6.1] - 2026-12-14
 
 ### Fixed
@@ -128,7 +146,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.1...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.2...develop
+[1.6.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.4.0...v1.5.0
