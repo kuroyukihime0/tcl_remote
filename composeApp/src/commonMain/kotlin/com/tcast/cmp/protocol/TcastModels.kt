@@ -114,6 +114,8 @@ data class AppSettings(
     val autoScanOnLaunch: Boolean = true,
     val autoReconnectRemembered: Boolean = true,
     val hapticFeedbackEnabled: Boolean = true,
+    val autoCheckUpdatesOnLaunch: Boolean = true,
+    val ignoredUpdateVersion: String = "",
     val customDeviceName: String = ""
 )
 

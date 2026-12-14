@@ -204,6 +204,8 @@ actual object PlatformBridge {
                 autoScanOnLaunch = props.getProperty("autoScanOnLaunch", "true") != "false",
                 autoReconnectRemembered = props.getProperty("autoReconnectRemembered", "true") != "false",
                 hapticFeedbackEnabled = props.getProperty("hapticFeedbackEnabled", "true") != "false",
+                autoCheckUpdatesOnLaunch = props.getProperty("autoCheckUpdatesOnLaunch", "true") != "false",
+                ignoredUpdateVersion = props.getProperty("ignoredUpdateVersion", ""),
                 customDeviceName = props.getProperty("customDeviceName", "")
             )
         }.getOrElse { AppSettings() }
@@ -216,6 +218,8 @@ actual object PlatformBridge {
                 setProperty("autoScanOnLaunch", settings.autoScanOnLaunch.toString())
                 setProperty("autoReconnectRemembered", settings.autoReconnectRemembered.toString())
                 setProperty("hapticFeedbackEnabled", settings.hapticFeedbackEnabled.toString())
+                setProperty("autoCheckUpdatesOnLaunch", settings.autoCheckUpdatesOnLaunch.toString())
+                setProperty("ignoredUpdateVersion", settings.ignoredUpdateVersion)
                 setProperty("customDeviceName", settings.customDeviceName)
             }
             settingsFile.outputStream().use { props.store(it, "TcastDeck settings") }
