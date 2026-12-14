@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-14
+
+### Added
+- **手机号短信验证码登录（TCL 鸿鹄账号）**：
+  - 在「远控」登录卡片新增「短信验证码 / 密码登录」模式切换，支持中国大陆 `+86` 11 位手机号、60 秒发送倒计时、6 位短信验证码输入与回车快捷提交；
+  - 完整复现官方 `POST /identify/common/sendVerifyCodeWithNetEase`（`bindType=3, sceneType=2`）与 `POST /identify/quickLogin` 加密接口，登录成功后与密码登录共享持久化凭证和自动续期逻辑；
+  - **Android 端**：接入官方同版本网易易盾 SDK（`io.github.yidun:captcha:3.6.9` + AndroidX `glide:4.16.0`），点击「获取验证码」直接弹出原生易盾滑块窗口，验证通过后自动发送短信；
+  - **Desktop 端**：复用内置 Ktor CIO 在本地 `127.0.0.1` 临时拉起一次性易盾前端验证页并在系统浏览器打开，用户完成滑块后自动回传 `validate` 票据并发送短信。
+
 ## [1.4.0] - 2026-12-14
 
 ### Added
@@ -94,7 +103,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.4.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.5.0...develop
+[1.5.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.0...v1.2.1
