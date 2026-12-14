@@ -10,6 +10,8 @@ import com.tcast.cmp.protocol.isValidChinaPhone
 import com.tcast.cmp.protocol.normalizeChinaPhone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -450,7 +452,8 @@ object TclCloudApiClient {
             val cleanUrl = videoUrl.trim()
             require(
                 (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) &&
-                    !cleanUrl.contains('"') && !cleanUrl.contains('\n') && !cleanUrl.contains('\r')
+                    !cleanUrl.contains('"') && !cleanUrl.contains('\\') &&
+                    !cleanUrl.contains('\n') && !cleanUrl.contains('\r')
             ) {
                 "请输入合法的 http:// 或 https:// 视频地址"
             }
@@ -462,18 +465,17 @@ object TclCloudApiClient {
             val sourceIdStr = defaultPlayer["sourceId"].orEmpty().ifBlank { "9" }
             val sourceIdNum = sourceIdStr.toIntOrNull() ?: 9
 
-            val actionMap = mapOf(
-                "action" to defaultPlayer["action"].orEmpty(),
-                "apkURL" to defaultPlayer["apkurl"].orEmpty(),
-                "className" to defaultPlayer["classname"].orEmpty(),
-                "cmd" to "224",
-                "link" to cleanUrl,
-                "packageName" to defaultPlayer["packgename"].orEmpty(),
-                "playerName" to defaultPlayer["playername"].orEmpty(),
-                "runtype" to defaultPlayer["runtype"].orEmpty(),
-                "sourceId" to sourceIdStr
-            )
-            val actionParamsStr = jsonStringWithDict(actionMap)
+            val actionParamsStr = buildJsonObject {
+                put("action", defaultPlayer["action"].orEmpty())
+                put("apkURL", defaultPlayer["apkurl"].orEmpty())
+                put("className", defaultPlayer["classname"].orEmpty())
+                put("cmd", "224")
+                put("link", cleanUrl)
+                put("packageName", defaultPlayer["packgename"].orEmpty())
+                put("playerName", defaultPlayer["playername"].orEmpty())
+                put("runtype", defaultPlayer["runtype"].orEmpty())
+                put("sourceId", sourceIdStr)
+            }.toString()
 
             val param = mapOf<String, Any?>(
                 "actionType" to "004",
@@ -486,16 +488,21 @@ object TclCloudApiClient {
         }
     }
 
-    suspend fun downloadBytes(url: String): Result<ByteArray> = withContext(Dispatchers.IO) {
-        runSuspendCatching {
-            val conn = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 15_000
-                instanceFollowRedirects = true
-                setRequestProperty("Cache-Control", "no-cache")
+    suspend fun downloadBytes(url: String, followRedirects: Boolean = true): Result<ByteArray> = withContext(Dispatchers.IO) {
+        val conn = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            instanceFollowRedirects = followRedirects
+            setRequestProperty("Cache-Control", "no-cache")
+        }
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { conn.disconnect() }
             }
-            try {
+        }
+        try {
+            runSuspendCatching {
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     error("下载图片失败 (HTTP $code)")
@@ -519,9 +526,10 @@ object TclCloudApiClient {
                     }
                     out.toByteArray()
                 }
-            } finally {
-                conn.disconnect()
             }
+        } finally {
+            cancelHandle.dispose()
+            conn.disconnect()
         }
     }
 
@@ -529,7 +537,7 @@ object TclCloudApiClient {
     // Internal HTTP, Encryption, and Double-Layer Signing Helpers
     // -------------------------------------------------------------------------
 
-    private fun fetchDefaultVideoResource(session: TclAccountSession): Map<String, String>? {
+    private suspend fun fetchDefaultVideoResource(session: TclAccountSession): Map<String, String>? {
         val raw = executeTcastGatewayRequest(
             method = "GET",
             pathAndQuery = "/tcast/v1/videoresource",
@@ -562,7 +570,7 @@ object TclCloudApiClient {
         return parsed.firstOrNull { it["sourceId"] == "9" } ?: parsed.firstOrNull()
     }
 
-    private fun executeFamilyPost(
+    private suspend fun executeFamilyPost(
         path: String,
         paramMap: Map<String, Any?>,
         session: TclAccountSession,
@@ -621,7 +629,7 @@ object TclCloudApiClient {
         return respObj
     }
 
-    private fun executeTcastGatewayRequest(
+    private suspend fun executeTcastGatewayRequest(
         method: String,
         pathAndQuery: String,
         jsonBody: String?,
@@ -754,8 +762,11 @@ object TclCloudApiClient {
                 val decrypted = runCatching { aesCbcDecrypt(trimmedRaw, aesKey, ACCOUNT_AES_IV) }.getOrNull()
                 if (!decrypted.isNullOrBlank() && decrypted.trimStart().startsWith("{")) {
                     decodedResp = decrypted
-                } else if (status in 200..299 && !path.contains("sendVerifyCode", ignoreCase = true)) {
-                    throw RsaDecryptRetryException("账号接口加密响应解密失败，可能公钥已轮换")
+                } else {
+                    invalidateRsaPublicKey()
+                    if (status in 200..299 && !path.contains("sendVerifyCode", ignoreCase = true)) {
+                        throw RsaDecryptRetryException("账号接口加密响应解密失败，可能公钥已轮换")
+                    }
                 }
             }
         }
@@ -772,6 +783,9 @@ object TclCloudApiClient {
         }
         if (status !in 200..299) {
             val msg = parsedErrorJson?.strOrNull("message").orEmpty()
+            if (msg.contains("decrypt", ignoreCase = true) || msg.contains("密钥") || msg.contains("解密")) {
+                invalidateRsaPublicKey()
+            }
             error(if (msg.isNotBlank()) "$msg (HTTP $status)" else "TCL 账号服务异常 (HTTP $status)")
         }
 
@@ -791,10 +805,11 @@ object TclCloudApiClient {
             ) {
                 throw CloudTokenExpiredException(msg.ifBlank { "Token 已失效 ($errorCode)" })
             }
-            if (!path.contains("sendVerifyCode", ignoreCase = true) &&
-                (msg.contains("decrypt", ignoreCase = true) || msg.contains("密钥") || msg.contains("解密"))
-            ) {
-                throw RsaDecryptRetryException(msg)
+            if (msg.contains("decrypt", ignoreCase = true) || msg.contains("密钥") || msg.contains("解密")) {
+                invalidateRsaPublicKey()
+                if (!path.contains("sendVerifyCode", ignoreCase = true)) {
+                    throw RsaDecryptRetryException(msg)
+                }
             }
             error(msg.ifBlank { "账号接口返回错误 ($errorCode)" })
         }
@@ -838,7 +853,7 @@ object TclCloudApiClient {
         }
     }
 
-    private fun sendHttp(
+    private suspend fun sendHttp(
         method: String,
         fullUrl: String,
         headers: Map<String, String>,
@@ -858,6 +873,11 @@ object TclCloudApiClient {
                 }
             }
         }
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { conn.disconnect() }
+            }
+        }
         return try {
             if (method == "POST") {
                 val bytes = (body ?: "").toByteArray(Charsets.UTF_8)
@@ -868,6 +888,7 @@ object TclCloudApiClient {
             val text = stream?.use { JvmTcastCore.readStreamLimited(it, MAX_API_RESPONSE_BYTES).toString(Charsets.UTF_8) }.orEmpty()
             code to text
         } finally {
+            cancelHandle.dispose()
             conn.disconnect()
         }
     }

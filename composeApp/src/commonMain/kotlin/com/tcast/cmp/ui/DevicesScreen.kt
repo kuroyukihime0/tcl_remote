@@ -330,6 +330,7 @@ fun DevicesScreen(
         // Remembered Auto-Reconnect Device Card (when not currently connected to it)
         val remembered = state.rememberedDevice
         val connectedIp = (state.connectionState as? ConnectionState.Connected)?.device?.ip
+        val isConnectingRemembered = (state.connectionState as? ConnectionState.Connecting)?.ip == remembered?.ip
         if (remembered != null && remembered.ip != connectedIp) {
             item(span = { GridItemSpan(columns) }) {
                 SoftCard(radius = TcastRadii.lg) {
@@ -363,11 +364,23 @@ fun DevicesScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = { onConnect(remembered) },
+                                    enabled = !isConnectingRemembered,
                                     shape = CircleShape,
-                                    border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.4f)),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (!isConnectingRemembered) ext.primaryBlue.copy(alpha = 0.45f) else ext.cardBorder
+                                    ),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = ext.primaryBlue,
+                                        disabledContentColor = ext.textSecondary
+                                    ),
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                                 ) {
-                                    Text("立即连接", color = ext.primaryBlue, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        text = if (isConnectingRemembered) "连接中..." else "立即连接",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = onForgetRemembered,
@@ -375,7 +388,7 @@ fun DevicesScreen(
                                     border = BorderStroke(1.dp, ext.cardBorder),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Close, "忘记设备", tint = ext.textSecondary, modifier = Modifier.size(15.dp))
+                                    Icon(Icons.Rounded.Close, null, tint = ext.textSecondary, modifier = Modifier.size(15.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("忘记", color = ext.textSecondary, fontSize = 12.sp)
                                 }
@@ -391,18 +404,30 @@ fun DevicesScreen(
                         ) {
                             OutlinedButton(
                                 onClick = { onConnect(remembered) },
+                                enabled = !isConnectingRemembered,
                                 shape = CircleShape,
-                                border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.45f)),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (!isConnectingRemembered) ext.primaryBlue.copy(alpha = 0.45f) else ext.cardBorder
+                                ),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = ext.primaryBlue,
+                                    disabledContentColor = ext.textSecondary
+                                ),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("立即连接", color = ext.primaryBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (isConnectingRemembered) "连接中..." else "立即连接",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                             OutlinedButton(
                                 onClick = onForgetRemembered,
                                 shape = CircleShape,
                                 border = BorderStroke(1.dp, ext.cardBorder)
                             ) {
-                                Icon(Icons.Rounded.Close, "忘记设备", tint = ext.textSecondary, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Close, null, tint = ext.textSecondary, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("忘记", color = ext.textSecondary, fontSize = 13.sp)
                             }
@@ -536,7 +561,7 @@ fun DevicesScreen(
                 val isConnecting = (state.connectionState as? ConnectionState.Connecting)?.ip == device.ip
                 SoftCard(
                     radius = TcastRadii.md,
-                    onClick = { if (!isConnected && !isConnecting) onConnect(device) }
+                    onClick = if (!isConnected && !isConnecting) ({ onConnect(device) }) else null
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),

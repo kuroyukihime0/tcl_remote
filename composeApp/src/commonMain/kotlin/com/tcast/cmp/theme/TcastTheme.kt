@@ -69,7 +69,7 @@ private val LightExtendedColors = DsmgrExtendedColors(
     buttonPurple = Color(0xFF6D28D9),
     buttonDanger = Color(0xFFDC2626),
     semanticGreen = Color(0xFF059669),
-    semanticAmber = Color(0xFFD97706),
+    semanticAmber = Color(0xFFB45309),
     semanticSky = Color(0xFF0284C7),
     semanticViolet = Color(0xFF7C3AED),
     semanticPink = Color(0xFFDB2777),
@@ -149,7 +149,7 @@ private val DarkColorScheme = darkColorScheme(
     onSurface = Color(0xFFF1F5F9),
     surfaceVariant = Color(0xFF18253E),
     onSurfaceVariant = Color(0xFF94A3B8),
-    outline = Color(0xFF1F2F4C)
+    outline = Color(0xFF3B4F73)
 )
 
 @Composable

@@ -45,6 +45,8 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.Locale
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
 import kotlin.concurrent.thread
 
@@ -132,11 +134,13 @@ actual object PlatformBridge {
                     val chosen = File(dir, file)
                     if (chosen.exists() && chosen.isFile) {
                         thread(name = "TcastApkInspect", isDaemon = true) {
-                            val item = if (JvmTcastCore.isValidApkFile(chosen)) {
-                                JvmTcastCore.buildLocalApkItem(chosen)
-                            } else {
-                                null
-                            }
+                            val item = runCatching {
+                                if (JvmTcastCore.isValidApkFile(chosen)) {
+                                    JvmTcastCore.buildLocalApkItem(chosen)
+                                } else {
+                                    null
+                                }
+                            }.getOrNull()
                             onSelected(item)
                         }
                         return@invokeLater
@@ -237,10 +241,15 @@ actual object PlatformBridge {
             val cmd = when {
                 os.contains("mac") -> listOf("open", "--", safeUrl)
                 os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", safeUrl)
-                else -> listOf("xdg-open", "--", safeUrl)
+                // Standard xdg-open rejects "--"; scheme is strictly verified to http/https above
+                else -> listOf("xdg-open", safeUrl)
             }
-            ProcessBuilder(cmd).start()
-            true
+            val proc = ProcessBuilder(cmd).start()
+            if (proc.waitFor(300, TimeUnit.MILLISECONDS)) {
+                proc.exitValue() == 0
+            } else {
+                true
+            }
         }.getOrDefault(false)
     }
 
@@ -370,7 +379,7 @@ actual object PlatformBridge {
         val nonce = UUID.randomUUID().toString().replace("-", "")
         val resultDeferred = CompletableDeferred<Result<String>>()
         val htmlPage = buildDesktopYiDunHtml(captchaId = captchaId, nonce = nonce)
-        var expectedOrigin = ""
+        val expectedOriginRef = AtomicReference("")
 
         val server = runCatching {
             embeddedServer(CIO, host = "127.0.0.1", port = 0) {
@@ -393,6 +402,7 @@ actual object PlatformBridge {
                             return@post
                         }
                         val origin = call.request.headers[HttpHeaders.Origin].orEmpty()
+                        val expectedOrigin = expectedOriginRef.get()
                         if (origin.isNotEmpty() && expectedOrigin.isNotEmpty() && origin != expectedOrigin) {
                             call.respondText("Forbidden origin", status = HttpStatusCode.Forbidden)
                             return@post
@@ -418,20 +428,20 @@ actual object PlatformBridge {
                         val validate = (obj?.get("validate") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
                         when {
                             validate.isNotEmpty() -> {
+                                runCatching { call.respondText("OK") }
                                 resultDeferred.complete(Result.success(validate))
-                                call.respondText("OK")
                             }
                             cancelled -> {
+                                runCatching { call.respondText("CANCELLED") }
                                 resultDeferred.complete(Result.failure(CloudCaptchaCancelledException("已取消人机安全验证")))
-                                call.respondText("CANCELLED")
                             }
                             else -> {
+                                runCatching { call.respondText("ERROR") }
                                 resultDeferred.complete(
                                     Result.failure(
                                         IllegalStateException(errorMsg.ifBlank { "易盾人机验证失败，请重试" })
                                     )
                                 )
-                                call.respondText("ERROR")
                             }
                         }
                     }
@@ -444,8 +454,9 @@ actual object PlatformBridge {
         try {
             val boundPort = server.engine.resolvedConnectors().firstOrNull()?.port
                 ?: return@withContext Result.failure(IllegalStateException("本地验证服务未分配有效端口"))
-            expectedOrigin = "http://127.0.0.1:$boundPort"
-            val url = "$expectedOrigin/captcha?nonce=$nonce"
+            val localOrigin = "http://127.0.0.1:$boundPort"
+            expectedOriginRef.set(localOrigin)
+            val url = "$localOrigin/captcha?nonce=$nonce"
             val opened = openUrl(url)
             if (!opened) {
                 return@withContext Result.failure(IllegalStateException("无法自动拉起系统浏览器进行人机验证，请检查默认浏览器配置"))
@@ -677,8 +688,8 @@ actual object PlatformBridge {
     actual suspend fun cloudPollRemoteSnapshotUrl(session: TclAccountSession, tvDeviceId: String): Result<String?> =
         TclCloudApiClient.pollRemoteSnapshotUrl(session, getClientDeviceId(), getDeviceName(), tvDeviceId)
 
-    actual suspend fun cloudDownloadBytes(url: String): Result<ByteArray> =
-        TclCloudApiClient.downloadBytes(url)
+    actual suspend fun cloudDownloadBytes(url: String, followRedirects: Boolean): Result<ByteArray> =
+        TclCloudApiClient.downloadBytes(url, followRedirects)
 
     actual suspend fun cloudRemotePlayUrl(
         session: TclAccountSession,

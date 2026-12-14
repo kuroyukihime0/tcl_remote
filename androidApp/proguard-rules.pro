@@ -1,12 +1,9 @@
-# Keep Kotlin metadata & Serialization
+# Keep Kotlin metadata & generic signatures for reflection / serialization safety
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
--keep,includedescriptorclasses class com.tcast.cmp.protocol.** { *; }
 
-# Keep NetEase YiDun Captcha SDK & JS Bridge
+# Keep NetEase YiDun Captcha SDK & WebView JS Bridge
 -keep public class com.netease.nis.captcha.** { *; }
 -keep public class com.netease.nis.basesdk.** { *; }
--keep public class android.webkit.** { *; }
--keepattributes SetJavaScriptEnabled, JavascriptInterface
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
@@ -21,8 +18,11 @@
     public *;
 }
 
-# Ktor CIO & Kotlin Coroutines runtime safety
--keep class io.ktor.** { *; }
+# Ktor CIO ServiceLoader & runtime reflection safety
+-keep class * implements io.ktor.server.config.ConfigLoader {
+    public <init>(...);
+}
+-keep class io.ktor.server.cio.** { *; }
 -dontwarn io.ktor.**
 -dontwarn org.slf4j.**
 -dontwarn java.lang.management.**

@@ -38,9 +38,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 object AndroidPlatformHooks {
+    @Volatile
     var appContext: Context? = null
+    @Volatile
     var apkPickerLauncher: ((callback: (LocalApkItem?) -> Unit) -> Unit)? = null
+    @Volatile
     var yidunCaptchaLauncher: ((captchaId: String, callback: (Result<String>) -> Unit) -> (() -> Unit))? = null
+    @Volatile
     var hapticViewRef: WeakReference<View>? = null
 }
 
@@ -513,8 +517,8 @@ actual object PlatformBridge {
     actual suspend fun cloudPollRemoteSnapshotUrl(session: TclAccountSession, tvDeviceId: String): Result<String?> =
         TclCloudApiClient.pollRemoteSnapshotUrl(session, getClientDeviceId(), deviceModelName(), tvDeviceId)
 
-    actual suspend fun cloudDownloadBytes(url: String): Result<ByteArray> =
-        TclCloudApiClient.downloadBytes(url)
+    actual suspend fun cloudDownloadBytes(url: String, followRedirects: Boolean): Result<ByteArray> =
+        TclCloudApiClient.downloadBytes(url, followRedirects)
 
     actual suspend fun cloudRemotePlayUrl(
         session: TclAccountSession,

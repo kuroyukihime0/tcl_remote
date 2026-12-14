@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -105,6 +106,20 @@ fun SettingsAboutScreen(
     bottomPadding: Dp
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(0) }
+    val settingsListState = rememberLazyListState()
+    val aboutListState = rememberLazyListState()
+
+    val savedDeviceName = state.settings.customDeviceName
+    var nameInput by rememberSaveable { mutableStateOf(savedDeviceName) }
+    var lastSyncedDeviceName by rememberSaveable { mutableStateOf(savedDeviceName) }
+    LaunchedEffect(savedDeviceName) {
+        if (savedDeviceName != lastSyncedDeviceName) {
+            if (nameInput == lastSyncedDeviceName) {
+                nameInput = savedDeviceName
+            }
+            lastSyncedDeviceName = savedDeviceName
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Box(
@@ -121,6 +136,7 @@ fun SettingsAboutScreen(
         }
 
         LazyColumn(
+            state = if (selectedTab == 0) settingsListState else aboutListState,
             modifier = Modifier
                 .fillMaxSize()
                 .imePadding(),
@@ -157,6 +173,8 @@ fun SettingsAboutScreen(
                             ) {
                                 ConnectionPolicyCard(
                                     state = state,
+                                    nameInput = nameInput,
+                                    onNameInputChange = { nameInput = it },
                                     onSetAutoScanOnLaunch = onSetAutoScanOnLaunch,
                                     onSetAutoReconnectRemembered = onSetAutoReconnectRemembered,
                                     onSetCustomDeviceName = onSetCustomDeviceName,
@@ -181,6 +199,8 @@ fun SettingsAboutScreen(
                     item {
                         ConnectionPolicyCard(
                             state = state,
+                            nameInput = nameInput,
+                            onNameInputChange = { nameInput = it },
                             onSetAutoScanOnLaunch = onSetAutoScanOnLaunch,
                             onSetAutoReconnectRemembered = onSetAutoReconnectRemembered,
                             onSetCustomDeviceName = onSetCustomDeviceName,
@@ -294,6 +314,8 @@ private fun InteractionFeedbackCard(
 @Composable
 private fun ConnectionPolicyCard(
     state: TcastUiState,
+    nameInput: String,
+    onNameInputChange: (String) -> Unit,
     onSetAutoScanOnLaunch: (Boolean) -> Unit,
     onSetAutoReconnectRemembered: (Boolean) -> Unit,
     onSetCustomDeviceName: (String) -> Unit,
@@ -301,11 +323,6 @@ private fun ConnectionPolicyCard(
 ) {
     val ext = TcastThemeTokens.colors
     val defaultName = remember { PlatformBridge.getDeviceName() }
-    var nameInput by rememberSaveable { mutableStateOf(state.settings.customDeviceName) }
-
-    LaunchedEffect(state.settings.customDeviceName) {
-        nameInput = state.settings.customDeviceName
-    }
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         SectionHeader(
@@ -360,7 +377,7 @@ private fun ConnectionPolicyCard(
         ) {
             OutlinedTextField(
                 value = nameInput,
-                onValueChange = { nameInput = it },
+                onValueChange = onNameInputChange,
                 placeholder = {
                     Text(
                         text = defaultName,

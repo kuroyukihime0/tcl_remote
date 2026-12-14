@@ -8,15 +8,20 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
@@ -26,21 +31,41 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import com.tcast.cmp.platform.PlatformBridge
+import com.tcast.cmp.protocol.LanSnapshotPreview
+import com.tcast.cmp.theme.TcastRadii
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -139,16 +164,17 @@ fun App(
 
         val pagerState = rememberPagerState(initialPage = 0, pageCount = { navItems.size })
 
-        // Keep Android status/navigation bar icon contrast synced with dark theme & dark terminal screen
-        val useDarkSystemBars = darkTheme || (!showDeviceCenter && pagerState.currentPage == 3)
-        LaunchedEffect(useDarkSystemBars) {
-            onSystemBarThemeChanged(useDarkSystemBars)
-        }
-
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useRail = maxWidth >= 840.dp
+            // Require enough height as well so landscape phones don't get clipped by a tall DesktopRail
+            val useRail = maxWidth >= 840.dp && maxHeight >= 500.dp
             val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
             val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+            // Keep Android status/navigation bar icon contrast synced with dark theme & full-screen dark terminal
+            val useDarkSystemBars = darkTheme || (!useRail && !showDeviceCenter && pagerState.currentPage == 3)
+            LaunchedEffect(useDarkSystemBars) {
+                onSystemBarThemeChanged(useDarkSystemBars)
+            }
 
             val statusLabel = when (val cs = state.connectionState) {
                 is ConnectionState.Connected -> cs.device.name
@@ -207,6 +233,7 @@ fun App(
                                     state = state,
                                     controller = controller,
                                     isWide = isWideContent,
+                                    showHeaderThemeToggle = false,
                                     darkTheme = darkTheme,
                                     onToggleTheme = toggleTheme,
                                     statusLabel = statusLabel,
@@ -236,22 +263,32 @@ fun App(
                     HorizontalPager(
                         state = pagerState,
                         userScrollEnabled = !showDeviceCenter && !(pagerState.currentPage == 0 && isRemoteTouchpadActive),
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .semantics {
+                                if (showDeviceCenter) {
+                                    @Suppress("DEPRECATION")
+                                    invisibleToUser()
+                                }
+                            }
                     ) { page ->
-                        MainTabContent(
-                            page = page,
-                            state = state,
-                            controller = controller,
-                            isWide = false,
-                            darkTheme = darkTheme,
-                            onToggleTheme = toggleTheme,
-                            statusLabel = statusLabel,
-                            statusTint = statusTint,
-                            onOpenDeviceCenter = openDeviceCenter,
-                            onRemoteTouchpadModeChanged = { isRemoteTouchpadActive = it },
-                            bottomPadding = mobileContentBottomPadding,
-                            terminalBottomPadding = mobileTerminalBottomPadding
-                        )
+                        saveableStateHolder.SaveableStateProvider(key = page) {
+                            MainTabContent(
+                                page = page,
+                                state = state,
+                                controller = controller,
+                                isWide = false,
+                                showHeaderThemeToggle = true,
+                                darkTheme = darkTheme,
+                                onToggleTheme = toggleTheme,
+                                statusLabel = statusLabel,
+                                statusTint = statusTint,
+                                onOpenDeviceCenter = openDeviceCenter,
+                                onRemoteTouchpadModeChanged = { isRemoteTouchpadActive = it },
+                                bottomPadding = mobileContentBottomPadding,
+                                terminalBottomPadding = mobileTerminalBottomPadding
+                            )
+                        }
                     }
 
                     AnimatedVisibility(
@@ -310,8 +347,104 @@ fun App(
                     )
                 }
             }
+
+            val lanShot = state.lanSnapshotPreview
+            if (lanShot != null) {
+                LanSnapshotPreviewDialog(
+                    lanShot = lanShot,
+                    onDismiss = { controller.clearLanSnapshotPreview() },
+                    onOpenUrl = { controller.openExternalUrl(it) }
+                )
+            }
         }
     }
+}
+
+private sealed interface GlobalLanImageDecodeState {
+    data object Decoding : GlobalLanImageDecodeState
+    data class Decoded(val bitmap: ImageBitmap) : GlobalLanImageDecodeState
+    data object Failed : GlobalLanImageDecodeState
+}
+
+@Composable
+private fun LanSnapshotPreviewDialog(
+    lanShot: LanSnapshotPreview,
+    onDismiss: () -> Unit,
+    onOpenUrl: (String) -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    val decodeState by produceState<GlobalLanImageDecodeState>(
+        initialValue = GlobalLanImageDecodeState.Decoding,
+        key1 = lanShot.imageBytes
+    ) {
+        val bmp = withContext(Dispatchers.Default) {
+            PlatformBridge.decodeImageBitmap(lanShot.imageBytes)
+        }
+        value = if (bmp != null) GlobalLanImageDecodeState.Decoded(bmp) else GlobalLanImageDecodeState.Failed
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("局域网电视截屏 (${lanShot.capturedAtText})", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(TcastRadii.sm))
+                    .background(ext.terminalCanvas),
+                contentAlignment = Alignment.Center
+            ) {
+                when (val ds = decodeState) {
+                    GlobalLanImageDecodeState.Decoding -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF22D3EE),
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Text("正在解码截屏...", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                        }
+                    }
+                    is GlobalLanImageDecodeState.Decoded -> {
+                        Image(
+                            bitmap = ds.bitmap,
+                            contentDescription = "局域网电视截屏",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    GlobalLanImageDecodeState.Failed -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.ErrorOutline, null, tint = Color(0xFFF87171), modifier = Modifier.size(26.dp))
+                            Text(
+                                text = "图片解码失败，可点击下方「浏览器打开原图」查看",
+                                fontSize = 12.sp,
+                                color = Color(0xFFFCA5A5),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onOpenUrl(lanShot.imageUrl) }) {
+                Text("浏览器打开原图")
+            }
+        }
+    )
 }
 
 @Composable
@@ -320,6 +453,7 @@ private fun MainTabContent(
     state: TcastUiState,
     controller: TcastController,
     isWide: Boolean,
+    showHeaderThemeToggle: Boolean,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
     statusLabel: String,
@@ -367,7 +501,7 @@ private fun MainTabContent(
                 onClick = onOpenDeviceCenter,
                 maxWidth = if (isWide) 180.dp else 132.dp
             )
-            if (!isWide) {
+            if (showHeaderThemeToggle) {
                 Box(
                     modifier = Modifier
                         .size(34.dp)
@@ -395,8 +529,6 @@ private fun MainTabContent(
                 onSendText = { controller.sendTextInput(it) },
                 onOpenDeviceCenter = onOpenDeviceCenter,
                 onTouchpadModeChanged = onRemoteTouchpadModeChanged,
-                onDismissLanSnapshot = { controller.clearLanSnapshotPreview() },
-                onOpenUrl = { controller.openExternalUrl(it) },
                 bottomPadding = bottomPadding
             )
             1 -> CloudRemoteScreen(

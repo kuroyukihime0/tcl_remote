@@ -4,11 +4,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
@@ -44,18 +45,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -68,12 +71,12 @@ import com.tcast.cmp.protocol.TcastFraming
 import com.tcast.cmp.protocol.TcastUiState
 import com.tcast.cmp.theme.TcastRadii
 import com.tcast.cmp.theme.TcastThemeTokens
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
  * Dedicated dark immersive protocol terminal (#0B1020 monospace console).
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TerminalScreen(
     state: TcastUiState,
@@ -83,8 +86,12 @@ fun TerminalScreen(
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
     var cmdInput by rememberSaveable { mutableStateOf("") }
     var hideHeartbeat by rememberSaveable { mutableStateOf(false) }
+    var autoFollow by remember { mutableStateOf(true) }
+    var copiedNotice by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -102,15 +109,29 @@ fun TerminalScreen(
         }
     }
 
-    val isAtBottom by remember {
-        derivedStateOf {
-            !listState.canScrollForward
+    LaunchedEffect(listState) {
+        var userDragging = false
+        launch {
+            listState.interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is DragInteraction.Start -> userDragging = true
+                    is DragInteraction.Stop, is DragInteraction.Cancel -> userDragging = false
+                }
+            }
         }
+        snapshotFlow { listState.canScrollForward to userDragging }
+            .collect { (canScrollForward, dragging) ->
+                if (dragging && canScrollForward) {
+                    autoFollow = false
+                } else if (!canScrollForward && !dragging) {
+                    autoFollow = true
+                }
+            }
     }
 
-    LaunchedEffect(visibleLogs.lastOrNull()?.id) {
-        if (visibleLogs.isNotEmpty() && isAtBottom && !listState.isScrollInProgress) {
-            listState.animateScrollToItem(visibleLogs.lastIndex)
+    LaunchedEffect(visibleLogs.lastOrNull()?.id, autoFollow) {
+        if (autoFollow && visibleLogs.isNotEmpty()) {
+            listState.scrollToItem(visibleLogs.lastIndex)
         }
     }
 
@@ -172,6 +193,45 @@ fun TerminalScreen(
                 Surface(
                     shape = CircleShape,
                     color = ext.terminalSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (copiedNotice) Color(0xFF34D399) else ext.terminalBorder
+                    ),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            if (visibleLogs.isNotEmpty()) {
+                                val text = visibleLogs.joinToString("\n") { entry ->
+                                    buildString {
+                                        append("${entry.timeText} [${entry.direction.name}] ${entry.summary}")
+                                        if (entry.raw.isNotBlank()) append("\n  ${entry.raw}")
+                                    }
+                                }
+                                clipboard.setText(AnnotatedString(text))
+                                copiedNotice = true
+                                scope.launch {
+                                    delay(1_500L)
+                                    copiedNotice = false
+                                }
+                            }
+                        }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制日志",
+                            tint = if (copiedNotice) Color(0xFF34D399) else Color(0xFF94A3B8),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = ext.terminalSurface,
                     border = BorderStroke(1.dp, ext.terminalBorder),
                     modifier = Modifier
                         .size(34.dp)
@@ -186,22 +246,24 @@ fun TerminalScreen(
                     }
                 }
             }
-            Text(
-                text = "4-byte BE Length Frame · AES-128-CBC / Plaintext",
-                color = Color(0xFF94A3B8),
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (!isImeVisible) {
+                Text(
+                    text = "4-byte BE Length Frame · AES-128-CBC / Plaintext",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
-        // Preset Command Pills + Heartbeat Filter
-        FlowRow(
+        // Single-row Preset Command Pills + Heartbeat Filter (keeps log viewport roomy even with IME open)
+        LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.fillMaxWidth()
         ) {
-            presets.forEach { (label, raw) ->
+            items(presets) { (label, raw) ->
                 Surface(
                     shape = CircleShape,
                     color = ext.terminalSurface,
@@ -221,53 +283,55 @@ fun TerminalScreen(
                     )
                 }
             }
-            Surface(
-                shape = CircleShape,
-                color = if (hideHeartbeat) Color(0xFF1E3A5F) else ext.terminalSurface,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (hideHeartbeat) Color(0xFF38BDF8) else ext.terminalBorder
-                ),
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .clickable { hideHeartbeat = !hideHeartbeat }
-            ) {
-                Text(
-                    text = if (hideHeartbeat) "已隐藏心跳" else "隐藏心跳",
-                    color = if (hideHeartbeat) Color(0xFF7DD3FC) else Color(0xFF94A3B8),
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
+            item {
+                Surface(
+                    shape = CircleShape,
+                    color = if (hideHeartbeat) Color(0xFF1E3A5F) else ext.terminalSurface,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (hideHeartbeat) Color(0xFF38BDF8) else ext.terminalBorder
+                    ),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { hideHeartbeat = !hideHeartbeat }
+                ) {
+                    Text(
+                        text = if (hideHeartbeat) "已隐藏心跳" else "隐藏心跳",
+                        color = if (hideHeartbeat) Color(0xFF7DD3FC) else Color(0xFF94A3B8),
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
 
-        // Monospace Log Stream with text selection & scroll-to-bottom pill
+        // Monospace Log Stream with per-entry selection & scroll-to-bottom pill
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            SelectionContainer {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(TcastRadii.md))
-                        .background(ext.terminalSurface)
-                        .border(1.dp, ext.terminalBorder, RoundedCornerShape(TcastRadii.md)),
-                    contentPadding = PaddingValues(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(visibleLogs, key = { it.id }) { entry ->
-                        val tagColor = when (entry.direction) {
-                            LogDirection.TX -> Color(0xFF60A5FA)
-                            LogDirection.RX -> Color(0xFF34D399)
-                            LogDirection.SYS -> Color(0xFFA78BFA)
-                            LogDirection.ERR -> Color(0xFFF87171)
-                        }
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(TcastRadii.md))
+                    .background(ext.terminalSurface)
+                    .border(1.dp, ext.terminalBorder, RoundedCornerShape(TcastRadii.md)),
+                contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(visibleLogs, key = { it.id }) { entry ->
+                    val tagColor = when (entry.direction) {
+                        LogDirection.TX -> Color(0xFF60A5FA)
+                        LogDirection.RX -> Color(0xFF34D399)
+                        LogDirection.SYS -> Color(0xFFA78BFA)
+                        LogDirection.ERR -> Color(0xFFF87171)
+                    }
+                    SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -276,7 +340,7 @@ fun TerminalScreen(
                             ) {
                                 Text(
                                     text = entry.timeText,
-                                    color = Color(0xFF64748B),
+                                    color = Color(0xFF94A3B8),
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,
                                     softWrap = false
@@ -312,7 +376,7 @@ fun TerminalScreen(
                 }
             }
 
-            if (!isAtBottom && visibleLogs.isNotEmpty()) {
+            if (!autoFollow && visibleLogs.isNotEmpty()) {
                 Surface(
                     shape = CircleShape,
                     color = Color(0xFF1E293B),
@@ -322,8 +386,9 @@ fun TerminalScreen(
                         .padding(12.dp)
                         .clip(CircleShape)
                         .clickable {
+                            autoFollow = true
                             scope.launch {
-                                listState.animateScrollToItem(visibleLogs.lastIndex)
+                                listState.scrollToItem(visibleLogs.lastIndex)
                             }
                         }
                 ) {
@@ -333,7 +398,7 @@ fun TerminalScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ArrowDownward,
-                            contentDescription = "回到底部",
+                            contentDescription = null,
                             tint = Color(0xFF38BDF8),
                             modifier = Modifier.size(14.dp)
                         )
@@ -365,7 +430,7 @@ fun TerminalScreen(
                         text = "原始指令，如 149>>15 或 223>>GET",
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = Color(0xFF64748B),
+                        color = Color(0xFF94A3B8),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -212,6 +213,10 @@ private fun CloudLoginView(
         }
     }
 
+    val clearErrIfNeeded = {
+        if (cloudState.loginError != null) onClearLoginError()
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -230,13 +235,13 @@ private fun CloudLoginView(
                             loginMode = loginMode,
                             onLoginModeChange = switchLoginMode,
                             smsPhone = smsPhone,
-                            onSmsPhoneChange = { smsPhone = normalizeChinaPhone(it).take(11) },
+                            onSmsPhoneChange = { smsPhone = normalizeChinaPhone(it).take(11); clearErrIfNeeded() },
                             passwordAccount = passwordAccount,
-                            onPasswordAccountChange = { passwordAccount = it },
+                            onPasswordAccountChange = { passwordAccount = it; clearErrIfNeeded() },
                             smsCode = smsCode,
-                            onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6) },
+                            onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6); clearErrIfNeeded() },
                             password = password,
-                            onPasswordChange = { password = it },
+                            onPasswordChange = { password = it; clearErrIfNeeded() },
                             showPassword = showPassword,
                             onToggleShowPassword = { showPassword = !showPassword },
                             isLoading = cloudState.isLoggingIn,
@@ -253,11 +258,11 @@ private fun CloudLoginView(
                             expanded = showManualImport,
                             onToggleExpand = { showManualImport = !showManualImport },
                             accountId = manualAccountId,
-                            onAccountIdChange = { manualAccountId = it },
+                            onAccountIdChange = { manualAccountId = it; clearErrIfNeeded() },
                             token = manualToken,
-                            onTokenChange = { manualToken = it },
+                            onTokenChange = { manualToken = it; clearErrIfNeeded() },
                             refreshToken = manualRefreshToken,
-                            onRefreshTokenChange = { manualRefreshToken = it },
+                            onRefreshTokenChange = { manualRefreshToken = it; clearErrIfNeeded() },
                             isLoading = cloudState.isLoggingIn,
                             onImport = { onImportManualSession(manualAccountId, manualToken, manualRefreshToken) }
                         )
@@ -273,13 +278,13 @@ private fun CloudLoginView(
                     loginMode = loginMode,
                     onLoginModeChange = switchLoginMode,
                     smsPhone = smsPhone,
-                    onSmsPhoneChange = { smsPhone = normalizeChinaPhone(it).take(11) },
+                    onSmsPhoneChange = { smsPhone = normalizeChinaPhone(it).take(11); clearErrIfNeeded() },
                     passwordAccount = passwordAccount,
-                    onPasswordAccountChange = { passwordAccount = it },
+                    onPasswordAccountChange = { passwordAccount = it; clearErrIfNeeded() },
                     smsCode = smsCode,
-                    onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6) },
+                    onSmsCodeChange = { smsCode = it.filter { ch -> ch.isDigit() }.take(6); clearErrIfNeeded() },
                     password = password,
-                    onPasswordChange = { password = it },
+                    onPasswordChange = { password = it; clearErrIfNeeded() },
                     showPassword = showPassword,
                     onToggleShowPassword = { showPassword = !showPassword },
                     isLoading = cloudState.isLoggingIn,
@@ -298,11 +303,11 @@ private fun CloudLoginView(
                     expanded = showManualImport,
                     onToggleExpand = { showManualImport = !showManualImport },
                     accountId = manualAccountId,
-                    onAccountIdChange = { manualAccountId = it },
+                    onAccountIdChange = { manualAccountId = it; clearErrIfNeeded() },
                     token = manualToken,
-                    onTokenChange = { manualToken = it },
+                    onTokenChange = { manualToken = it; clearErrIfNeeded() },
                     refreshToken = manualRefreshToken,
-                    onRefreshTokenChange = { manualRefreshToken = it },
+                    onRefreshTokenChange = { manualRefreshToken = it; clearErrIfNeeded() },
                     isLoading = cloudState.isLoggingIn,
                     onImport = { onImportManualSession(manualAccountId, manualToken, manualRefreshToken) }
                 )
@@ -425,7 +430,7 @@ private fun LoginFormCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
-                            color = ext.primaryBlue
+                            color = LocalContentColor.current
                         )
                         Spacer(Modifier.width(6.dp))
                         Text("验证中", fontSize = 12.sp, maxLines = 1, softWrap = false)
@@ -715,6 +720,25 @@ private fun CloudLoggedInView(
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var pendingRemoveDevice by remember { mutableStateOf<CloudTvDevice?>(null) }
 
+    // Hoist form drafts & per-tab scroll states outside LazyColumn so scrolling/tab switches preserve edits
+    var videoUrl by rememberSaveable { mutableStateOf("") }
+    var qrOrDeviceId by rememberSaveable { mutableStateOf("") }
+    var inviteCodeInput by rememberSaveable { mutableStateOf("") }
+    val remoteFamilyName = cloudState.familyInfo?.name.orEmpty()
+    var familyNameInput by rememberSaveable { mutableStateOf(remoteFamilyName) }
+    var lastSyncedFamilyName by rememberSaveable { mutableStateOf(remoteFamilyName) }
+    LaunchedEffect(remoteFamilyName) {
+        if (remoteFamilyName != lastSyncedFamilyName) {
+            if (familyNameInput == lastSyncedFamilyName) {
+                familyNameInput = remoteFamilyName
+            }
+            lastSyncedFamilyName = remoteFamilyName
+        }
+    }
+
+    val controlListState = rememberLazyListState()
+    val familyListState = rememberLazyListState()
+
     val session = cloudState.session ?: return
     val triggerHaptic: (HapticKind) -> Unit = { kind ->
         if (hapticFeedbackEnabled) {
@@ -737,6 +761,7 @@ private fun CloudLoggedInView(
         }
 
         LazyColumn(
+            state = if (selectedSubTab == 0) controlListState else familyListState,
             modifier = Modifier
                 .fillMaxSize()
                 .imePadding(),
@@ -769,6 +794,8 @@ private fun CloudLoggedInView(
                                 CloudActionsCard(
                                     device = cloudState.selectedDevice,
                                     isOperating = cloudState.isOperating,
+                                    videoUrl = videoUrl,
+                                    onVideoUrlChange = { videoUrl = it },
                                     onRequestPowerOff = {
                                         triggerHaptic(HapticKind.Click)
                                         showPowerOffConfirm = true
@@ -816,6 +843,8 @@ private fun CloudLoggedInView(
                         CloudActionsCard(
                             device = cloudState.selectedDevice,
                             isOperating = cloudState.isOperating,
+                            videoUrl = videoUrl,
+                            onVideoUrlChange = { videoUrl = it },
                             onRequestPowerOff = {
                                 triggerHaptic(HapticKind.Click)
                                 showPowerOffConfirm = true
@@ -831,6 +860,10 @@ private fun CloudLoggedInView(
                 item {
                     BindAndInviteCard(
                         isOperating = cloudState.isOperating,
+                        qrOrDeviceId = qrOrDeviceId,
+                        onQrOrDeviceIdChange = { qrOrDeviceId = it },
+                        inviteCodeInput = inviteCodeInput,
+                        onInviteCodeInputChange = { inviteCodeInput = it },
                         onBindTvDevice = onBindTvDevice,
                         onAcceptInvite = onAcceptInvite
                     )
@@ -838,6 +871,8 @@ private fun CloudLoggedInView(
                 item {
                     FamilyManagementCard(
                         cloudState = cloudState,
+                        familyNameInput = familyNameInput,
+                        onFamilyNameInputChange = { familyNameInput = it },
                         onRefreshFamily = onRefreshFamily,
                         onUpdateFamilyName = onUpdateFamilyName,
                         onCreateInvite = onCreateInvite,
@@ -1163,6 +1198,12 @@ private fun SnapshotPreviewCard(
     val isCapturing = snapshotState is CloudSnapshotState.Capturing
     var showZoomDialog by remember { mutableStateOf(false) }
 
+    LaunchedEffect(device?.deviceId, snapshotState) {
+        if (snapshotState !is CloudSnapshotState.Loaded) {
+            showZoomDialog = false
+        }
+    }
+
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1240,7 +1281,7 @@ private fun SnapshotPreviewCard(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.padding(16.dp)
                     ) {
-                        CircularProgressIndicator(color = ext.accentCyan, strokeWidth = 2.5.dp)
+                        CircularProgressIndicator(color = Color(0xFF22D3EE), strokeWidth = 2.5.dp)
                         Text(
                             text = if (snapshotState.attempt == 0) "已下发截屏指令，等待电视响应..."
                             else "正在拉取电视截屏（第 ${snapshotState.attempt}/${snapshotState.maxAttempts} 次轮询）...",
@@ -1256,7 +1297,7 @@ private fun SnapshotPreviewCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.padding(16.dp)
                     ) {
-                        Icon(Icons.Rounded.ErrorOutline, null, tint = ext.semanticRed, modifier = Modifier.size(28.dp))
+                        Icon(Icons.Rounded.ErrorOutline, null, tint = Color(0xFFF87171), modifier = Modifier.size(28.dp))
                         Text(
                             text = snapshotState.message,
                             fontSize = 12.sp,
@@ -1277,7 +1318,7 @@ private fun SnapshotPreviewCard(
                     }
                     when (val ds = decodeState) {
                         CloudImageDecodeState.Decoding -> {
-                            CircularProgressIndicator(color = ext.accentCyan, strokeWidth = 2.dp)
+                            CircularProgressIndicator(color = Color(0xFF22D3EE), strokeWidth = 2.dp)
                         }
                         is CloudImageDecodeState.Decoded -> {
                             Image(
@@ -1324,7 +1365,7 @@ private fun SnapshotPreviewCard(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.padding(16.dp)
                             ) {
-                                Icon(Icons.Rounded.ErrorOutline, null, tint = ext.semanticRed, modifier = Modifier.size(26.dp))
+                                Icon(Icons.Rounded.ErrorOutline, null, tint = Color(0xFFF87171), modifier = Modifier.size(26.dp))
                                 Text(
                                     text = "截屏图片解码失败，请点击下方「原图」在浏览器中查看",
                                     fontSize = 12.sp,
@@ -1370,11 +1411,12 @@ private fun SnapshotPreviewCard(
 private fun CloudActionsCard(
     device: CloudTvDevice?,
     isOperating: Boolean,
+    videoUrl: String,
+    onVideoUrlChange: (String) -> Unit,
     onRequestPowerOff: () -> Unit,
     onRemotePlayUrl: (String) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
-    var videoUrl by rememberSaveable { mutableStateOf("") }
     val canPlay = device != null && device.isOnline && videoUrl.isNotBlank() && !isOperating
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
@@ -1443,7 +1485,7 @@ private fun CloudActionsCard(
         ) {
             OutlinedTextField(
                 value = videoUrl,
-                onValueChange = { videoUrl = it },
+                onValueChange = onVideoUrlChange,
                 placeholder = { Text("输入 http(s):// 视频或点播链接", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
@@ -1477,12 +1519,14 @@ private fun CloudActionsCard(
 @Composable
 private fun BindAndInviteCard(
     isOperating: Boolean,
+    qrOrDeviceId: String,
+    onQrOrDeviceIdChange: (String) -> Unit,
+    inviteCodeInput: String,
+    onInviteCodeInputChange: (String) -> Unit,
     onBindTvDevice: (String) -> Unit,
     onAcceptInvite: (String) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
-    var qrOrDeviceId by rememberSaveable { mutableStateOf("") }
-    var inviteCodeInput by rememberSaveable { mutableStateOf("") }
     val canBind = qrOrDeviceId.isNotBlank() && !isOperating
     val canJoin = inviteCodeInput.isNotBlank() && !isOperating
 
@@ -1516,7 +1560,7 @@ private fun BindAndInviteCard(
         ) {
             OutlinedTextField(
                 value = qrOrDeviceId,
-                onValueChange = { qrOrDeviceId = it },
+                onValueChange = onQrOrDeviceIdChange,
                 placeholder = { Text("粘贴二维码 URL 或 deviceId", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -1556,7 +1600,7 @@ private fun BindAndInviteCard(
         ) {
             OutlinedTextField(
                 value = inviteCodeInput,
-                onValueChange = { inviteCodeInput = it },
+                onValueChange = onInviteCodeInputChange,
                 placeholder = { Text("输入家庭邀请码") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -1584,19 +1628,18 @@ private fun BindAndInviteCard(
 @Composable
 private fun FamilyManagementCard(
     cloudState: CloudRemoteUiState,
+    familyNameInput: String,
+    onFamilyNameInputChange: (String) -> Unit,
     onRefreshFamily: () -> Unit,
     onUpdateFamilyName: (String) -> Unit,
     onCreateInvite: () -> Unit,
     onRequestRemoveDevice: (CloudTvDevice) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
+    @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     val family = cloudState.familyInfo
-    var familyNameInput by rememberSaveable { mutableStateOf(family?.name.orEmpty()) }
     var copiedInviteCode by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(family?.name) {
-        familyNameInput = family?.name.orEmpty()
-    }
 
     SoftCard(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1612,7 +1655,15 @@ private fun FamilyManagementCard(
                 modifier = Modifier.weight(1f)
             )
             IconButton(onClick = onRefreshFamily, enabled = !cloudState.isLoadingFamily) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新家庭", tint = ext.primaryBlue)
+                if (cloudState.isLoadingFamily) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = ext.primaryBlue
+                    )
+                } else {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新家庭", tint = ext.primaryBlue)
+                }
             }
         }
 
@@ -1643,7 +1694,7 @@ private fun FamilyManagementCard(
         ) {
             OutlinedTextField(
                 value = familyNameInput,
-                onValueChange = { familyNameInput = it },
+                onValueChange = onFamilyNameInputChange,
                 label = { Text("家庭名称") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
