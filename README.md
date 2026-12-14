@@ -37,8 +37,8 @@
 
 工作流位于 `.github/workflows/cd.yml`：
 
-- 推送到 `main` 或 `develop` 分支：自动构建 **Android APK**（Release + Debug）与 **macOS DMG / Linux DEB / Windows MSI**，并上传为 Workflow Artifacts。
-- 推送 `v*` 标签（如 `git tag -a v1.1.0 -m "Release v1.1.0" && git push origin v1.1.0`）或在 Actions 页面手动触发并勾选发布：自动提取 `CHANGELOG.md` 对应版本日志创建 **GitHub Release**，并附带全平台安装包及 `SHA256SUMS.txt`。
+- 仅在推送 `v*` 版本标签（如 `git tag -a v1.2.0 -m "Release v1.2.0" && git push origin v1.2.0`）或在 Actions 页面手动触发 `workflow_dispatch` 时运行，避免 Git Flow 同步 `main` / `develop` 分支时重复触发多次全平台打包。
+- 自动构建 **Android APK**（Release + Debug）与 **macOS DMG / Linux DEB / Windows MSI**，并从 `CHANGELOG.md` 提取对应版本日志自动创建 **GitHub Release** 及 `SHA256SUMS.txt`。
 - （可选）如需使用自定义正式签名密钥打包 Android Release APK，可在仓库 `Settings -> Secrets and variables -> Actions` 中配置：
   - `ANDROID_KEYSTORE_BASE64`
   - `ANDROID_KEYSTORE_PASSWORD`

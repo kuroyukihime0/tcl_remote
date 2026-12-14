@@ -2,9 +2,6 @@ name: Build & Release CD
 
 on:
   push:
-    branches:
-      - main
-      - develop
     tags:
       - "v*"
   workflow_dispatch:
