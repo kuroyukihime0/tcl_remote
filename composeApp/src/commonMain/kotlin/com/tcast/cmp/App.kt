@@ -10,28 +10,36 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.graphics.Color
@@ -40,29 +48,41 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.NewReleases
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsRemote
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import com.tcast.cmp.platform.PlatformBridge
+import com.tcast.cmp.protocol.AppUpdateDownloadState
+import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LanSnapshotPreview
+import com.tcast.cmp.theme.AccentIconBadge
 import com.tcast.cmp.theme.TcastRadii
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -356,7 +376,300 @@ fun App(
                     onOpenUrl = { controller.openExternalUrl(it) }
                 )
             }
+
+            val promptRelease = state.updatePromptRelease
+            if (promptRelease != null && lanShot == null) {
+                UpdateAvailableDialog(
+                    release = promptRelease,
+                    downloadState = state.updateDownloadState,
+                    onDownloadAndInstall = { controller.downloadAndInstallUpdate() },
+                    onCancelDownload = { controller.cancelUpdateDownload() },
+                    onInstallDownloaded = { controller.installDownloadedUpdate() },
+                    onOpenUrl = { controller.openExternalUrl(it) },
+                    onIgnoreVersion = { controller.ignoreUpdateVersion(promptRelease) },
+                    onDismiss = { controller.dismissUpdatePrompt() }
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun UpdateAvailableDialog(
+    release: GitHubReleaseInfo,
+    downloadState: AppUpdateDownloadState,
+    onDownloadAndInstall: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstallDownloaded: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onIgnoreVersion: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    val canInAppInstall = PlatformBridge.supportsInAppUpdate &&
+        release.assetName.endsWith(".apk", ignoreCase = true)
+    val activeDownload = when (downloadState) {
+        is AppUpdateDownloadState.Downloading ->
+            if (downloadState.tagName == release.tagName) downloadState else AppUpdateDownloadState.Idle
+        is AppUpdateDownloadState.Verifying ->
+            if (downloadState.tagName == release.tagName) downloadState else AppUpdateDownloadState.Idle
+        is AppUpdateDownloadState.ReadyToInstall ->
+            if (downloadState.tagName == release.tagName) downloadState else AppUpdateDownloadState.Idle
+        is AppUpdateDownloadState.Failed ->
+            if (downloadState.tagName == release.tagName) downloadState else AppUpdateDownloadState.Idle
+        AppUpdateDownloadState.Idle -> AppUpdateDownloadState.Idle
+    }
+    val isBusy = activeDownload is AppUpdateDownloadState.Downloading ||
+        activeDownload is AppUpdateDownloadState.Verifying
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ext.cardSurface,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AccentIconBadge(
+                    icon = Icons.Rounded.NewReleases,
+                    tint = ext.semanticAmber,
+                    size = 38.dp,
+                    iconSize = 20.dp,
+                    radius = TcastRadii.sm
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "发现新版本 ${release.tagName}",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ext.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "v${AppBuildInfo.VERSION_NAME} → ${release.tagName}" +
+                            if (release.publishedAt.isNotBlank()) " · ${release.publishedAt}" else "",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = ext.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp, max = 220.dp)
+                        .clip(RoundedCornerShape(TcastRadii.sm))
+                        .background(ext.subtleSurface)
+                        .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.sm))
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = release.releaseNotes.ifBlank { "前往 GitHub Releases 查看本版本完整更新内容。" },
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = ext.textPrimary
+                    )
+                }
+
+                if (release.assetName.isNotBlank()) {
+                    val sizeText = if (release.assetSizeBytes > 0L) {
+                        " (${formatDialogByteSize(release.assetSizeBytes)})"
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = "安装包：${release.assetName}$sizeText",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = ext.accentCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                when (activeDownload) {
+                    is AppUpdateDownloadState.Downloading -> {
+                        val pct = activeDownload.progress?.let { (it * 100f).toInt().coerceIn(0, 100) }
+                        val progressText = buildString {
+                            append(formatDialogByteSize(activeDownload.downloadedBytes))
+                            if (activeDownload.totalBytes > 0L) {
+                                append(" / ")
+                                append(formatDialogByteSize(activeDownload.totalBytes))
+                            }
+                            if (pct != null) append(" · $pct%")
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("正在下载更新...", fontSize = 12.sp, color = ext.textPrimary, fontWeight = FontWeight.Medium)
+                                Text(progressText, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = ext.primaryBlue)
+                            }
+                            if (activeDownload.progress != null) {
+                                LinearProgressIndicator(
+                                    progress = { activeDownload.progress!! },
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                                    color = ext.primaryBlue,
+                                    trackColor = ext.primaryBlue.copy(alpha = 0.16f)
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                                    color = ext.primaryBlue,
+                                    trackColor = ext.primaryBlue.copy(alpha = 0.16f)
+                                )
+                            }
+                        }
+                    }
+                    is AppUpdateDownloadState.Verifying -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("正在校验安装包完整性...", fontSize = 12.sp, color = ext.textPrimary, fontWeight = FontWeight.Medium)
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                                color = ext.accentCyan,
+                                trackColor = ext.accentCyan.copy(alpha = 0.16f)
+                            )
+                        }
+                    }
+                    is AppUpdateDownloadState.ReadyToInstall -> {
+                        val hint = activeDownload.permissionHint
+                        Text(
+                            text = hint ?: "安装包已校验就绪，点击「立即安装」调起系统安装器。",
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = if (hint != null) ext.semanticAmber else ext.semanticGreen
+                        )
+                    }
+                    is AppUpdateDownloadState.Failed -> {
+                        Text(
+                            text = activeDownload.message,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = ext.semanticRed
+                        )
+                    }
+                    AppUpdateDownloadState.Idle -> Unit
+                }
+
+                if (!isBusy) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Start
+                    ) {
+                        TextButton(
+                            onClick = onIgnoreVersion,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsOff,
+                                contentDescription = null,
+                                tint = ext.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "忽略此版本更新",
+                                fontSize = 12.sp,
+                                color = ext.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                isBusy -> {
+                    Button(
+                        onClick = onDismiss,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.buttonPrimary,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("后台下载", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                    }
+                }
+                activeDownload is AppUpdateDownloadState.ReadyToInstall -> {
+                    Button(
+                        onClick = onInstallDownloaded,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.buttonPrimary,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(Icons.Rounded.InstallMobile, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("立即安装", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = {
+                            if (canInAppInstall) {
+                                onDownloadAndInstall()
+                            } else {
+                                onOpenUrl(release.downloadUrl)
+                                onDismiss()
+                            }
+                        },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.buttonPrimary,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (canInAppInstall) Icons.Rounded.InstallMobile else Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (canInAppInstall) "下载并安装" else "前往下载",
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (isBusy) {
+                TextButton(onClick = onCancelDownload) {
+                    Text("取消下载", color = ext.semanticRed)
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("稍后再说", color = ext.textSecondary)
+                }
+            }
+        }
+    )
+}
+
+private fun formatDialogByteSize(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kb = 1024L
+    val mb = 1024L * 1024L
+    return when {
+        bytes >= mb -> {
+            val tenths = (bytes * 10L) / mb
+            "${tenths / 10}.${tenths % 10} MB"
+        }
+        bytes >= kb -> "${bytes / kb} KB"
+        else -> "$bytes B"
     }
 }
 
@@ -574,6 +887,8 @@ private fun MainTabContent(
                 onSetAutoScanOnLaunch = { controller.setAutoScanOnLaunch(it) },
                 onSetAutoReconnectRemembered = { controller.setAutoReconnectRemembered(it) },
                 onSetHapticFeedbackEnabled = { controller.setHapticFeedbackEnabled(it) },
+                onSetAutoCheckUpdatesOnLaunch = { controller.setAutoCheckUpdatesOnLaunch(it) },
+                onClearIgnoredUpdateVersion = { controller.clearIgnoredUpdateVersion() },
                 onSetCustomDeviceName = { controller.setCustomDeviceName(it) },
                 onForgetRemembered = { controller.forgetRememberedDevice() },
                 onOpenDeviceCenter = onOpenDeviceCenter,

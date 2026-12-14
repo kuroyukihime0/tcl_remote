@@ -66,6 +66,8 @@ actual object PlatformBridge {
     private const val KEY_AUTO_SCAN = "auto_scan_on_launch"
     private const val KEY_AUTO_RECONNECT = "auto_reconnect_remembered"
     private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback_enabled"
+    private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates_on_launch"
+    private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
     private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
     private const val KEY_CLIENT_DEVICE_ID = "client_device_id"
     private const val KEY_CLOUD_ACCOUNT_ID = "cloud_account_id"
@@ -250,6 +252,8 @@ actual object PlatformBridge {
             autoScanOnLaunch = prefs.getBoolean(KEY_AUTO_SCAN, true),
             autoReconnectRemembered = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
             hapticFeedbackEnabled = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true),
+            autoCheckUpdatesOnLaunch = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
+            ignoredUpdateVersion = prefs.getString(KEY_IGNORED_UPDATE_VERSION, "").orEmpty(),
             customDeviceName = prefs.getString(KEY_CUSTOM_DEVICE_NAME, "").orEmpty()
         )
     }
@@ -262,6 +266,8 @@ actual object PlatformBridge {
             .putBoolean(KEY_AUTO_SCAN, settings.autoScanOnLaunch)
             .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnectRemembered)
             .putBoolean(KEY_HAPTIC_FEEDBACK, settings.hapticFeedbackEnabled)
+            .putBoolean(KEY_AUTO_CHECK_UPDATES, settings.autoCheckUpdatesOnLaunch)
+            .putString(KEY_IGNORED_UPDATE_VERSION, settings.ignoredUpdateVersion)
             .putString(KEY_CUSTOM_DEVICE_NAME, settings.customDeviceName)
             .apply()
     }
