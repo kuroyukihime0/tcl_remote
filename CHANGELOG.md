@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-14
+
+### Added
+- **局域网已连电视一键绑定 TCL 账号**：
+  - 完整解析局域网 `159>>` 握手响应中的电视元数据（`tvDeviceId`、`clientType`、`dnum`、`mac`、`softwareVersion` 等），并在协议日志与设备中心展示云端 `deviceId`；
+  - 登录 TCL 账号后，在「远程控制」空白态、「家庭与绑定」卡片及「设备中心」已连接横幅中均提供**一键绑定当前局域网电视**入口（免扫码直连 `/tcast/family/v1/device/bind`），并自动比对家庭列表标注「已绑定远控」状态；
+  - 对老旧固件未在握手包下发 `tvDeviceId` 的电视给出清晰提示，无缝回退至远程二维码 / 手动 `deviceId` / 家庭邀请码绑定。
+
 ## [1.7.1] - 2026-12-14
 
 ### Added
@@ -162,7 +170,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.1...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.2...develop
+[1.7.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.6.1...v1.6.2
