@@ -6,6 +6,7 @@ import com.tcast.cmp.protocol.AppSettings
 import com.tcast.cmp.protocol.CloudFamilyInfo
 import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
+import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
@@ -158,6 +159,7 @@ actual object PlatformBridge {
                 themeMode = themeMode,
                 autoScanOnLaunch = props.getProperty("autoScanOnLaunch", "true") != "false",
                 autoReconnectRemembered = props.getProperty("autoReconnectRemembered", "true") != "false",
+                hapticFeedbackEnabled = props.getProperty("hapticFeedbackEnabled", "true") != "false",
                 customDeviceName = props.getProperty("customDeviceName", "")
             )
         }.getOrElse { AppSettings() }
@@ -169,10 +171,15 @@ actual object PlatformBridge {
                 setProperty("themeMode", settings.themeMode.name)
                 setProperty("autoScanOnLaunch", settings.autoScanOnLaunch.toString())
                 setProperty("autoReconnectRemembered", settings.autoReconnectRemembered.toString())
+                setProperty("hapticFeedbackEnabled", settings.hapticFeedbackEnabled.toString())
                 setProperty("customDeviceName", settings.customDeviceName)
             }
             settingsFile.outputStream().use { props.store(it, "TcastDeck settings") }
         }
+    }
+
+    actual fun performHaptic(kind: HapticKind) {
+        // Desktop platforms do not expose standard tactile vibration motors
     }
 
     actual fun openUrl(url: String): Boolean {

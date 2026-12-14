@@ -826,6 +826,11 @@ class TcastController {
         appendLog(LogDirection.SYS, if (enabled) "已开启记忆设备自动回连" else "已关闭记忆设备自动回连")
     }
 
+    fun setHapticFeedbackEnabled(enabled: Boolean) {
+        updateSettings { it.copy(hapticFeedbackEnabled = enabled) }
+        appendLog(LogDirection.SYS, if (enabled) "已开启遥控按键震动反馈" else "已关闭遥控按键震动反馈")
+    }
+
     fun setCustomDeviceName(name: String) {
         val clean = name.trim()
         updateSettings { it.copy(customDeviceName = clean) }

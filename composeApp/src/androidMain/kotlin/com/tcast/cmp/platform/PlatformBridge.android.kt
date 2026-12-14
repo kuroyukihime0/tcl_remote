@@ -8,17 +8,25 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.tcast.cmp.protocol.AppSettings
 import com.tcast.cmp.protocol.CloudFamilyInfo
 import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
+import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
+import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.UUID
@@ -26,6 +34,7 @@ import java.util.UUID
 object AndroidPlatformHooks {
     var appContext: Context? = null
     var apkPickerLauncher: ((callback: (LocalApkItem?) -> Unit) -> Unit)? = null
+    var hapticViewRef: WeakReference<View>? = null
 }
 
 actual object PlatformBridge {
@@ -40,6 +49,7 @@ actual object PlatformBridge {
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_AUTO_SCAN = "auto_scan_on_launch"
     private const val KEY_AUTO_RECONNECT = "auto_reconnect_remembered"
+    private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback_enabled"
     private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
     private const val KEY_CLIENT_DEVICE_ID = "client_device_id"
     private const val KEY_CLOUD_ACCOUNT_ID = "cloud_account_id"
@@ -212,6 +222,7 @@ actual object PlatformBridge {
             themeMode = themeMode,
             autoScanOnLaunch = prefs.getBoolean(KEY_AUTO_SCAN, true),
             autoReconnectRemembered = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
+            hapticFeedbackEnabled = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true),
             customDeviceName = prefs.getString(KEY_CUSTOM_DEVICE_NAME, "").orEmpty()
         )
     }
@@ -223,8 +234,62 @@ actual object PlatformBridge {
             .putString(KEY_THEME_MODE, settings.themeMode.name)
             .putBoolean(KEY_AUTO_SCAN, settings.autoScanOnLaunch)
             .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnectRemembered)
+            .putBoolean(KEY_HAPTIC_FEEDBACK, settings.hapticFeedbackEnabled)
             .putString(KEY_CUSTOM_DEVICE_NAME, settings.customDeviceName)
             .apply()
+    }
+
+    actual fun performHaptic(kind: HapticKind) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val view = AndroidPlatformHooks.hapticViewRef?.get()
+            if (view != null && view.isAttachedToWindow) {
+                val constant = when (kind) {
+                    HapticKind.Light -> HapticFeedbackConstants.CLOCK_TICK
+                    HapticKind.Click -> HapticFeedbackConstants.VIRTUAL_KEY
+                    HapticKind.Strong -> HapticFeedbackConstants.LONG_PRESS
+                }
+                if (view.performHapticFeedback(constant)) {
+                    return
+                }
+            }
+        }
+        val ctx = AndroidPlatformHooks.appContext ?: return
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            if (!vibrator.hasVibrator()) return
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                    val effectId = when (kind) {
+                        HapticKind.Light -> VibrationEffect.EFFECT_TICK
+                        HapticKind.Click -> VibrationEffect.EFFECT_CLICK
+                        HapticKind.Strong -> VibrationEffect.EFFECT_HEAVY_CLICK
+                    }
+                    vibrator.vibrate(VibrationEffect.createPredefined(effectId))
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> {
+                    val ms = when (kind) {
+                        HapticKind.Light -> 12L
+                        HapticKind.Click -> 18L
+                        HapticKind.Strong -> 32L
+                    }
+                    vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+                }
+                else -> {
+                    val ms = when (kind) {
+                        HapticKind.Light -> 12L
+                        HapticKind.Click -> 18L
+                        HapticKind.Strong -> 32L
+                    }
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(ms)
+                }
+            }
+        }
     }
 
     actual fun openUrl(url: String): Boolean {
