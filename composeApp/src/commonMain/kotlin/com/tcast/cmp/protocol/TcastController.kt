@@ -47,6 +47,7 @@ data class TcastUiState(
     val settings: AppSettings = AppSettings(),
     val updateState: UpdateCheckState = UpdateCheckState.Idle,
     val updateDownloadState: AppUpdateDownloadState = AppUpdateDownloadState.Idle,
+    val updatePromptRelease: GitHubReleaseInfo? = null,
     val cloud: CloudRemoteUiState = CloudRemoteUiState(),
     val lanSnapshotPreview: LanSnapshotPreview? = null,
     val toastEvent: ToastEvent? = null
@@ -81,6 +82,7 @@ class TcastController {
     private var familyRefreshJob: Job? = null
     private var smsSendJob: Job? = null
     private var smsCooldownJob: Job? = null
+    private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private val apkPushJobsMutex = Mutex()
     private val apkPushTimeoutJobs = mutableMapOf<String, Job>()
@@ -164,6 +166,14 @@ class TcastController {
             startDiscovery(autoStarted = true)
         } else {
             appendLog(LogDirection.SYS, "启动自动后台扫描已关闭", "可在设备中心手动扫描或于设置中开启")
+        }
+        if (loadedSettings.autoCheckUpdatesOnLaunch) {
+            scope.launch {
+                delay(1_200L)
+                if (_uiState.value.settings.autoCheckUpdatesOnLaunch) {
+                    checkForUpdates(silent = true)
+                }
+            }
         }
     }
 
@@ -1094,6 +1104,40 @@ class TcastController {
         appendLog(LogDirection.SYS, if (enabled) "已开启遥控按键震动反馈" else "已关闭遥控按键震动反馈")
     }
 
+    fun setAutoCheckUpdatesOnLaunch(enabled: Boolean) {
+        updateSettings { it.copy(autoCheckUpdatesOnLaunch = enabled) }
+        appendLog(LogDirection.SYS, if (enabled) "已开启启动自动检查更新" else "已关闭启动自动检查更新")
+    }
+
+    fun dismissUpdatePrompt() {
+        if (_uiState.value.updatePromptRelease != null) {
+            _uiState.update { it.copy(updatePromptRelease = null) }
+        }
+    }
+
+    fun ignoreUpdateVersion(release: GitHubReleaseInfo) {
+        val normalized = release.versionName.trim().removePrefix("v").removePrefix("V")
+        if (normalized.isNotEmpty()) {
+            updateSettings { it.copy(ignoredUpdateVersion = normalized) }
+        }
+        _uiState.update { it.copy(updatePromptRelease = null) }
+        emitToast("已忽略 ${release.tagName} 版本更新提示")
+        appendLog(LogDirection.SYS, "已忽略版本更新提示", release.tagName)
+    }
+
+    fun clearIgnoredUpdateVersion() {
+        if (_uiState.value.settings.ignoredUpdateVersion.isBlank()) return
+        updateSettings { it.copy(ignoredUpdateVersion = "") }
+        emitToast("已恢复新版本更新弹窗提示")
+        appendLog(LogDirection.SYS, "已清除忽略的更新版本记录")
+    }
+
+    private fun isUpdateVersionIgnored(versionName: String, ignoredVersion: String): Boolean {
+        val cleanIgnored = ignoredVersion.trim()
+        if (cleanIgnored.isEmpty()) return false
+        return VersionComparator.compare(versionName, cleanIgnored) == 0
+    }
+
     fun setCustomDeviceName(name: String) {
         val clean = name.trim()
         updateSettings { it.copy(customDeviceName = clean) }
@@ -1116,28 +1160,39 @@ class TcastController {
         PlatformBridge.saveAppSettings(latest.settings)
     }
 
-    fun checkForUpdates() {
-        if (_uiState.value.updateState is UpdateCheckState.Checking) return
-        _uiState.update { it.copy(updateState = UpdateCheckState.Checking) }
+    fun checkForUpdates(silent: Boolean = false) {
+        if (updateCheckJob?.isActive == true) {
+            if (silent) return
+            updateCheckJob?.cancel()
+        }
+        if (!silent) {
+            _uiState.update { it.copy(updateState = UpdateCheckState.Checking) }
+        }
         appendLog(
             LogDirection.SYS,
-            "检查 GitHub Release 更新",
+            if (silent) "启动自动检查 GitHub Release 更新" else "检查 GitHub Release 更新",
             "repo=${AppBuildInfo.GITHUB_REPO} current=v${AppBuildInfo.VERSION_NAME}"
         )
-        scope.launch {
+        updateCheckJob = scope.launch {
             val result = PlatformBridge.fetchLatestGitHubRelease(
                 repoSlug = AppBuildInfo.GITHUB_REPO,
                 currentVersion = AppBuildInfo.VERSION_NAME
             )
             result.onSuccess { release ->
                 if (release == null) {
-                    _uiState.update { it.copy(updateState = UpdateCheckState.NoReleaseYet(AppBuildInfo.VERSION_NAME)) }
-                    emitToast("仓库暂未发布 GitHub Release")
+                    if (!silent) {
+                        _uiState.update { it.copy(updateState = UpdateCheckState.NoReleaseYet(AppBuildInfo.VERSION_NAME)) }
+                        emitToast("仓库暂未发布 GitHub Release")
+                    }
                     appendLog(LogDirection.SYS, "检查更新结果：暂无发行版")
                     return@onSuccess
                 }
                 val cmp = VersionComparator.compare(release.versionName, AppBuildInfo.VERSION_NAME)
                 if (cmp > 0) {
+                    val ignored = isUpdateVersionIgnored(
+                        versionName = release.versionName,
+                        ignoredVersion = _uiState.value.settings.ignoredUpdateVersion
+                    )
                     _uiState.update { state ->
                         val nextDownload = when (val dl = state.updateDownloadState) {
                             is AppUpdateDownloadState.ReadyToInstall ->
@@ -1151,13 +1206,16 @@ class TcastController {
                                 currentVersion = AppBuildInfo.VERSION_NAME,
                                 latest = release
                             ),
-                            updateDownloadState = nextDownload
+                            updateDownloadState = nextDownload,
+                            updatePromptRelease = if (silent && !ignored) release else state.updatePromptRelease
                         )
                     }
-                    emitToast("发现新版本 ${release.tagName}")
+                    if (!silent) {
+                        emitToast("发现新版本 ${release.tagName}")
+                    }
                     appendLog(
                         LogDirection.SYS,
-                        "发现新版本 ${release.tagName}",
+                        if (silent && ignored) "发现新版本 ${release.tagName}（已忽略弹窗）" else "发现新版本 ${release.tagName}",
                         "asset=${release.assetName.ifBlank { "Release 页面" }}"
                     )
                 } else {
@@ -1172,17 +1230,22 @@ class TcastController {
                                 currentVersion = AppBuildInfo.VERSION_NAME,
                                 latest = release
                             ),
-                            updateDownloadState = nextDownload
+                            updateDownloadState = nextDownload,
+                            updatePromptRelease = null
                         )
                     }
-                    emitToast("当前已是最新版本 (v${AppBuildInfo.VERSION_NAME})")
+                    if (!silent) {
+                        emitToast("当前已是最新版本 (v${AppBuildInfo.VERSION_NAME})")
+                    }
                     appendLog(LogDirection.SYS, "当前已是最新版本", "latest=${release.tagName}")
                 }
             }.onFailure { err ->
                 val msg = err.message?.takeIf { it.isNotBlank() } ?: "网络异常，无法访问 GitHub Releases"
-                _uiState.update { it.copy(updateState = UpdateCheckState.Error(msg)) }
-                emitToast("检查更新失败：$msg")
-                appendLog(LogDirection.ERR, "检查更新失败", msg)
+                if (!silent) {
+                    _uiState.update { it.copy(updateState = UpdateCheckState.Error(msg)) }
+                    emitToast("检查更新失败：$msg")
+                }
+                appendLog(LogDirection.ERR, if (silent) "自动检查更新失败" else "检查更新失败", msg)
             }
         }
     }
@@ -2344,6 +2407,7 @@ class TcastController {
         smsSendJob?.cancel()
         smsCooldownJob?.cancel()
         tvAppsTimeoutJob?.cancel()
+        updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)

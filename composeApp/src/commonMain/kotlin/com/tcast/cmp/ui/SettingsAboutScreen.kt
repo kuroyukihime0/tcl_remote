@@ -86,6 +86,7 @@ import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.TcastUiState
 import com.tcast.cmp.protocol.ThemeMode
 import com.tcast.cmp.protocol.UpdateCheckState
+import com.tcast.cmp.protocol.VersionComparator
 import com.tcast.cmp.theme.AccentIconBadge
 import com.tcast.cmp.theme.DsmgrSegmentedControl
 import com.tcast.cmp.theme.SoftCard
@@ -102,6 +103,8 @@ fun SettingsAboutScreen(
     onSetAutoScanOnLaunch: (Boolean) -> Unit,
     onSetAutoReconnectRemembered: (Boolean) -> Unit,
     onSetHapticFeedbackEnabled: (Boolean) -> Unit,
+    onSetAutoCheckUpdatesOnLaunch: (Boolean) -> Unit,
+    onClearIgnoredUpdateVersion: () -> Unit,
     onSetCustomDeviceName: (String) -> Unit,
     onForgetRemembered: () -> Unit,
     onOpenDeviceCenter: () -> Unit,
@@ -169,6 +172,12 @@ fun SettingsAboutScreen(
                                     hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
                                     onSetHapticFeedbackEnabled = onSetHapticFeedbackEnabled
                                 )
+                                UpdatePolicyCard(
+                                    autoCheckUpdatesOnLaunch = state.settings.autoCheckUpdatesOnLaunch,
+                                    ignoredUpdateVersion = state.settings.ignoredUpdateVersion,
+                                    onSetAutoCheckUpdatesOnLaunch = onSetAutoCheckUpdatesOnLaunch,
+                                    onClearIgnoredUpdateVersion = onClearIgnoredUpdateVersion
+                                )
                                 NetworkOverviewCard(
                                     state = state,
                                     onOpenDeviceCenter = onOpenDeviceCenter
@@ -201,6 +210,14 @@ fun SettingsAboutScreen(
                         InteractionFeedbackCard(
                             hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
                             onSetHapticFeedbackEnabled = onSetHapticFeedbackEnabled
+                        )
+                    }
+                    item {
+                        UpdatePolicyCard(
+                            autoCheckUpdatesOnLaunch = state.settings.autoCheckUpdatesOnLaunch,
+                            ignoredUpdateVersion = state.settings.ignoredUpdateVersion,
+                            onSetAutoCheckUpdatesOnLaunch = onSetAutoCheckUpdatesOnLaunch,
+                            onClearIgnoredUpdateVersion = onClearIgnoredUpdateVersion
                         )
                     }
                     item {
@@ -242,10 +259,12 @@ fun SettingsAboutScreen(
                                 GitHubUpdateCard(
                                     updateState = state.updateState,
                                     updateDownloadState = state.updateDownloadState,
+                                    ignoredUpdateVersion = state.settings.ignoredUpdateVersion,
                                     onCheckUpdates = onCheckUpdates,
                                     onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
                                     onCancelUpdateDownload = onCancelUpdateDownload,
                                     onInstallDownloadedUpdate = onInstallDownloadedUpdate,
+                                    onClearIgnoredUpdateVersion = onClearIgnoredUpdateVersion,
                                     onOpenUrl = onOpenUrl
                                 )
                             }
@@ -257,10 +276,12 @@ fun SettingsAboutScreen(
                         GitHubUpdateCard(
                             updateState = state.updateState,
                             updateDownloadState = state.updateDownloadState,
+                            ignoredUpdateVersion = state.settings.ignoredUpdateVersion,
                             onCheckUpdates = onCheckUpdates,
                             onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
                             onCancelUpdateDownload = onCancelUpdateDownload,
                             onInstallDownloadedUpdate = onInstallDownloadedUpdate,
+                            onClearIgnoredUpdateVersion = onClearIgnoredUpdateVersion,
                             onOpenUrl = onOpenUrl
                         )
                     }
@@ -323,6 +344,71 @@ private fun InteractionFeedbackCard(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun UpdatePolicyCard(
+    autoCheckUpdatesOnLaunch: Boolean,
+    ignoredUpdateVersion: String,
+    onSetAutoCheckUpdatesOnLaunch: (Boolean) -> Unit,
+    onClearIgnoredUpdateVersion: () -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader(
+            icon = Icons.Rounded.SystemUpdateAlt,
+            tint = ext.semanticGreen,
+            title = "软件更新策略",
+            subtitle = "GitHub Releases 启动检查与新版本提醒"
+        )
+        Spacer(Modifier.height(14.dp))
+        SettingSwitchRow(
+            title = "启动时自动检查更新",
+            subtitle = "打开应用后静默检查 GitHub 新版本，有更新时弹出内容提示（不强制更新）",
+            checked = autoCheckUpdatesOnLaunch,
+            onCheckedChange = onSetAutoCheckUpdatesOnLaunch
+        )
+
+        val cleanIgnored = ignoredUpdateVersion.trim()
+        if (cleanIgnored.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(TcastRadii.sm))
+                    .background(ext.subtleSurface)
+                    .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.sm))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "已忽略版本弹窗：v$cleanIgnored",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ext.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "后续更高版本发布时仍会自动提醒，也可随时恢复当前版本提示",
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = ext.textSecondary
+                    )
+                }
+                OutlinedButton(
+                    onClick = onClearIgnoredUpdateVersion,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, ext.cardBorder),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text("恢复提示", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                }
+            }
+        }
     }
 }
 
@@ -577,10 +663,12 @@ private fun BrandHeroCard() {
 private fun GitHubUpdateCard(
     updateState: UpdateCheckState,
     updateDownloadState: AppUpdateDownloadState,
+    ignoredUpdateVersion: String,
     onCheckUpdates: () -> Unit,
     onDownloadAndInstallUpdate: () -> Unit,
     onCancelUpdateDownload: () -> Unit,
     onInstallDownloadedUpdate: () -> Unit,
+    onClearIgnoredUpdateVersion: () -> Unit,
     onOpenUrl: (String) -> Unit
 ) {
     val ext = TcastThemeTokens.colors
@@ -805,6 +893,8 @@ private fun GitHubUpdateCard(
             }
             is UpdateCheckState.UpdateAvailable -> {
                 val rel = updateState.latest
+                val isVersionIgnored = ignoredUpdateVersion.isNotBlank() &&
+                    VersionComparator.compare(rel.versionName, ignoredUpdateVersion) == 0
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -838,6 +928,23 @@ private fun GitHubUpdateCard(
                                 fontFamily = FontFamily.Monospace,
                                 color = ext.textSecondary
                             )
+                        }
+                        if (isVersionIgnored) {
+                            Surface(
+                                onClick = onClearIgnoredUpdateVersion,
+                                shape = CircleShape,
+                                color = ext.cardSurface,
+                                border = BorderStroke(1.dp, ext.cardBorder)
+                            ) {
+                                Text(
+                                    text = "已忽略弹窗 · 恢复",
+                                    fontSize = 10.sp,
+                                    color = ext.textSecondary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
 
