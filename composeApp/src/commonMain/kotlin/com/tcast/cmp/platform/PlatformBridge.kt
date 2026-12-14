@@ -8,6 +8,8 @@ import com.tcast.cmp.protocol.CryptoMode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.LocalApkItem
+import com.tcast.cmp.protocol.QuickShortcut
+import com.tcast.cmp.protocol.RemoteKey
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.UpdateInstallResult
@@ -67,6 +69,14 @@ expect object PlatformBridge {
     fun loadAppSettings(): AppSettings
     fun saveAppSettings(settings: AppSettings)
     fun performHaptic(kind: HapticKind = HapticKind.Click)
+    val hasIrEmitter: Boolean
+    fun sendIrKey(key: RemoteKey): Boolean
+    fun sendIrShortcut(shortcut: QuickShortcut): Boolean
+    suspend fun sendWakeOnLan(
+        macAddress: String,
+        targetIp: String? = null,
+        broadcastIp: String? = null
+    ): Result<Unit>
     fun openUrl(url: String): Boolean
     suspend fun fetchLatestGitHubRelease(repoSlug: String, currentVersion: String): Result<GitHubReleaseInfo?>
     val supportsInAppUpdate: Boolean
