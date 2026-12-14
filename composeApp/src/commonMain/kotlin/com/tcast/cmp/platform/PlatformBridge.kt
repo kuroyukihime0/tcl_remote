@@ -1,10 +1,14 @@
 package com.tcast.cmp.platform
 
+import androidx.compose.ui.graphics.ImageBitmap
 import com.tcast.cmp.protocol.AppSettings
+import com.tcast.cmp.protocol.CloudFamilyInfo
+import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.CryptoMode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
+import com.tcast.cmp.protocol.TclAccountSession
 
 data class NetworkInfo(
     val localIp: String?,
@@ -59,4 +63,29 @@ expect object PlatformBridge {
     fun saveAppSettings(settings: AppSettings)
     fun openUrl(url: String): Boolean
     suspend fun fetchLatestGitHubRelease(repoSlug: String, currentVersion: String): Result<GitHubReleaseInfo?>
+
+    // TCL Cloud Account & WAN Remote Control
+    fun getClientDeviceId(): String
+    fun loadCloudSession(): TclAccountSession?
+    fun saveCloudSession(session: TclAccountSession)
+    fun clearCloudSession()
+    fun decodeImageBitmap(bytes: ByteArray): ImageBitmap?
+
+    suspend fun cloudLoginWithPassword(phone: String, password: String): Result<TclAccountSession>
+    suspend fun cloudRefreshToken(session: TclAccountSession): Result<TclAccountSession>
+    suspend fun cloudFetchUserInfo(session: TclAccountSession): Result<TclAccountSession>
+    suspend fun cloudLogout(session: TclAccountSession): Result<Unit>
+    suspend fun cloudReportEquipment(session: TclAccountSession): Result<Unit>
+
+    suspend fun cloudGetFamilyInfo(session: TclAccountSession, familyId: String? = null): Result<CloudFamilyInfo>
+    suspend fun cloudBindTvDevice(session: TclAccountSession, familyId: String, tvDeviceId: String): Result<CloudFamilyInfo>
+    suspend fun cloudRemoveTvDevice(session: TclAccountSession, familyId: String, tvDeviceId: String): Result<Unit>
+    suspend fun cloudAcceptFamilyInvite(session: TclAccountSession, inviteCode: String): Result<Unit>
+    suspend fun cloudCreateFamilyInvite(session: TclAccountSession, familyId: String): Result<CloudInviteCode>
+    suspend fun cloudUpdateFamilyName(session: TclAccountSession, familyId: String, newName: String): Result<CloudFamilyInfo>
+    suspend fun cloudRemotePowerOff(session: TclAccountSession, tvDeviceId: String): Result<Unit>
+    suspend fun cloudTriggerRemoteSnapshot(session: TclAccountSession, tvDeviceId: String): Result<Unit>
+    suspend fun cloudPollRemoteSnapshotUrl(session: TclAccountSession, tvDeviceId: String): Result<String?>
+    suspend fun cloudDownloadBytes(url: String): Result<ByteArray>
+    suspend fun cloudRemotePlayUrl(session: TclAccountSession, tvDeviceId: String, videoUrl: String): Result<Unit>
 }

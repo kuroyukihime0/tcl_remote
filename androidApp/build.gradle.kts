@@ -13,9 +13,9 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
-val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.1.0"
+val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.2.0"
 val appVersionName = (findProperty("appVersion") as String?)?.removePrefix("v")?.ifBlank { null } ?: defaultAppVersion
-val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 2
+val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 3
 
 android {
     namespace = "com.tcast.cmp"

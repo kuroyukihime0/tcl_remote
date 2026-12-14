@@ -35,6 +35,7 @@ data class TcastUiState(
     val logs: List<TerminalLogEntry> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val updateState: UpdateCheckState = UpdateCheckState.Idle,
+    val cloud: CloudRemoteUiState = CloudRemoteUiState(),
     val toastMessage: String? = null
 )
 
@@ -52,6 +53,7 @@ class TcastController {
     private var discoverySession: DiscoverySession? = null
     private var tcpSession: TcpSession? = null
     private var heartbeatJob: Job? = null
+    private var snapshotJob: Job? = null
     private var logCounter = 0L
     private var negotiatedCryptoMode: CryptoMode = CryptoMode.Plain
     private var pendingHandshake: CompletableDeferred<TcastCommands.ParsedResponse.Handshake>? = null
@@ -72,11 +74,21 @@ class TcastController {
         refreshNetworkInfo()
         val loadedSettings = PlatformBridge.loadAppSettings()
         val remembered = PlatformBridge.loadRememberedDevice()
+        val savedCloudSession = PlatformBridge.loadCloudSession()
         _uiState.update {
             it.copy(
                 settings = loadedSettings,
-                rememberedDevice = remembered
+                rememberedDevice = remembered,
+                cloud = it.cloud.copy(session = savedCloudSession)
             )
+        }
+        if (savedCloudSession != null) {
+            appendLog(
+                LogDirection.SYS,
+                "已载入保存的 TCL 账号凭证：${savedCloudSession.displayName}",
+                "accountId=${savedCloudSession.accountId}（正在后台同步远程家庭设备）"
+            )
+            cloudRefreshFamilyInfo(silent = true)
         }
         if (remembered != null) {
             appendLog(
@@ -722,7 +734,513 @@ class TcastController {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // TCL Cloud Account & WAN Remote Control Actions
+    // -------------------------------------------------------------------------
+
+    fun cloudLoginWithPassword(phone: String, password: String) {
+        if (_uiState.value.cloud.isLoggingIn) return
+        val cleanPhone = phone.trim()
+        if (cleanPhone.isEmpty() || password.isEmpty()) {
+            _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入手机号和密码")) }
+            return
+        }
+        _uiState.update {
+            it.copy(cloud = it.cloud.copy(isLoggingIn = true, loginError = null))
+        }
+        appendLog(LogDirection.TX, "TCL 鸿鹄账号密码登录", "phone=${maskPhone(cleanPhone)}")
+        scope.launch {
+            val res = PlatformBridge.cloudLoginWithPassword(cleanPhone, password)
+            res.onSuccess { session ->
+                PlatformBridge.saveCloudSession(session)
+                _uiState.update {
+                    it.copy(
+                        cloud = CloudRemoteUiState(session = session),
+                        toastMessage = "登录成功：${session.displayName}"
+                    )
+                }
+                appendLog(
+                    LogDirection.RX,
+                    "TCL 账号登录成功并已保存凭证",
+                    "accountId=${session.accountId} nickname=${session.nickname.ifBlank { "-" }}"
+                )
+                // Fire-and-forget official equipment report after login
+                scope.launch {
+                    PlatformBridge.cloudReportEquipment(session)
+                }
+                cloudRefreshFamilyInfo(silent = false)
+            }.onFailure { err ->
+                val msg = err.message ?: "登录失败，请检查手机号与密码"
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(isLoggingIn = false, loginError = msg),
+                        toastMessage = "登录失败：$msg"
+                    )
+                }
+                appendLog(LogDirection.ERR, "TCL 账号登录失败", msg)
+            }
+        }
+    }
+
+    fun cloudImportManualSession(accountId: String, token: String, refreshToken: String) {
+        val cleanId = accountId.trim()
+        val cleanToken = token.trim().removePrefix("Bearer ").trim()
+        val cleanRefresh = refreshToken.trim()
+        if (cleanId.isEmpty() || cleanToken.isEmpty()) {
+            _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请填写 AccountID 和 AccessToken")) }
+            return
+        }
+        _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = true, loginError = null)) }
+        scope.launch {
+            val draft = TclAccountSession(
+                accountId = cleanId,
+                token = cleanToken,
+                refreshToken = cleanRefresh,
+                loginTimeMs = PlatformBridge.currentTimeMillis()
+            )
+            val verified = PlatformBridge.cloudFetchUserInfo(draft).getOrElse { draft }
+            PlatformBridge.saveCloudSession(verified)
+            _uiState.update {
+                it.copy(
+                    cloud = CloudRemoteUiState(session = verified),
+                    toastMessage = "已保存手动导入的 TCL 凭证"
+                )
+            }
+            appendLog(LogDirection.SYS, "手动导入 TCL 账号凭证", "accountId=${verified.accountId}")
+            cloudRefreshFamilyInfo(silent = false)
+        }
+    }
+
+    fun cloudRefreshSession() {
+        val session = _uiState.value.cloud.session ?: return
+        if (_uiState.value.cloud.isOperating) return
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true, lastError = null)) }
+        scope.launch {
+            val refreshed = if (session.refreshToken.isNotBlank()) {
+                PlatformBridge.cloudRefreshToken(session)
+            } else {
+                PlatformBridge.cloudFetchUserInfo(session)
+            }
+            refreshed.onSuccess { updated ->
+                val withProfile = PlatformBridge.cloudFetchUserInfo(updated).getOrElse { updated }
+                PlatformBridge.saveCloudSession(withProfile)
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(session = withProfile, isOperating = false),
+                        toastMessage = "TCL 账号凭证已刷新"
+                    )
+                }
+                appendLog(LogDirection.SYS, "已刷新 TCL 账号凭证", "accountId=${withProfile.accountId}")
+                cloudRefreshFamilyInfo(silent = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "刷新凭证失败"
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(isOperating = false, lastError = msg),
+                        toastMessage = msg
+                    )
+                }
+                appendLog(LogDirection.ERR, "刷新 TCL 凭证失败", msg)
+            }
+        }
+    }
+
+    fun cloudLogout() {
+        val session = _uiState.value.cloud.session
+        snapshotJob?.cancel()
+        snapshotJob = null
+        PlatformBridge.clearCloudSession()
+        _uiState.update {
+            it.copy(
+                cloud = CloudRemoteUiState(),
+                toastMessage = "已退出 TCL 账号并清除本地凭证"
+            )
+        }
+        appendLog(LogDirection.SYS, "已退出 TCL 账号并清除凭证")
+        if (session != null) {
+            scope.launch {
+                PlatformBridge.cloudLogout(session)
+            }
+        }
+    }
+
+    fun cloudRefreshFamilyInfo(silent: Boolean = false) {
+        if (_uiState.value.cloud.session == null) return
+        _uiState.update { it.copy(cloud = it.cloud.copy(isLoadingFamily = true, lastError = null)) }
+        scope.launch {
+            val currentFamilyId = _uiState.value.cloud.familyInfo?.familyId?.takeIf { it.isNotBlank() }
+            val result = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudGetFamilyInfo(sess, currentFamilyId)
+            }
+            result.onSuccess { family ->
+                _uiState.update { state ->
+                    val prevSel = state.cloud.selectedDeviceId
+                    val nextSel = when {
+                        prevSel != null && family.devices.any { it.deviceId == prevSel } -> prevSel
+                        else -> family.devices.firstOrNull { it.isOnline }?.deviceId
+                            ?: family.devices.firstOrNull()?.deviceId
+                    }
+                    state.copy(
+                        cloud = state.cloud.copy(
+                            familyInfo = family,
+                            selectedDeviceId = nextSel,
+                            isLoadingFamily = false,
+                            lastError = null
+                        ),
+                        toastMessage = if (silent) state.toastMessage else "已同步远程家庭：${family.devices.size} 台电视"
+                    )
+                }
+                appendLog(
+                    LogDirection.RX,
+                    "同步远程家庭设备列表",
+                    "family=${family.name.ifBlank { family.familyId }} devices=${family.devices.size} members=${family.members.size}"
+                )
+            }.onFailure { err ->
+                val msg = err.message ?: "获取远程设备列表失败"
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(isLoadingFamily = false, lastError = msg),
+                        toastMessage = if (silent) it.toastMessage else msg
+                    )
+                }
+                appendLog(LogDirection.ERR, "获取远程家庭设备失败", msg)
+            }
+        }
+    }
+
+    fun cloudSelectDevice(deviceId: String) {
+        snapshotJob?.cancel()
+        snapshotJob = null
+        _uiState.update {
+            it.copy(
+                cloud = it.cloud.copy(
+                    selectedDeviceId = deviceId,
+                    snapshotState = CloudSnapshotState.Idle
+                )
+            )
+        }
+    }
+
+    fun cloudCaptureSnapshot() {
+        val device = _uiState.value.cloud.selectedDevice
+        if (device == null) {
+            _uiState.update { it.copy(toastMessage = "请先选择一台已绑定的远程电视") }
+            return
+        }
+        if (!device.isOnline) {
+            _uiState.update { it.copy(toastMessage = "该电视当前离线，无法获取远程截屏") }
+            return
+        }
+        snapshotJob?.cancel()
+        snapshotJob = scope.launch {
+            _uiState.update {
+                it.copy(cloud = it.cloud.copy(snapshotState = CloudSnapshotState.Capturing(0, SNAPSHOT_MAX_ATTEMPTS)))
+            }
+            appendLog(LogDirection.TX, "远程截屏指令 (actionType=003)", "deviceId=${device.deviceId}")
+            val trigger = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudTriggerRemoteSnapshot(sess, device.deviceId)
+            }
+            if (trigger.isFailure) {
+                val msg = trigger.exceptionOrNull()?.message ?: "触发远程截屏失败"
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(snapshotState = CloudSnapshotState.Error(msg)),
+                        toastMessage = msg
+                    )
+                }
+                appendLog(LogDirection.ERR, "触发远程截屏失败", msg)
+                return@launch
+            }
+
+            // Mirrors official RemoteBindViewModel: 1s initial delay, then up to 8 polls every 2.5s
+            delay(1_000L)
+            for (attempt in 1..SNAPSHOT_MAX_ATTEMPTS) {
+                if (!isActive) return@launch
+                _uiState.update {
+                    it.copy(cloud = it.cloud.copy(snapshotState = CloudSnapshotState.Capturing(attempt, SNAPSHOT_MAX_ATTEMPTS)))
+                }
+                val pollRes = executeWithCloudAutoRefresh { sess ->
+                    PlatformBridge.cloudPollRemoteSnapshotUrl(sess, device.deviceId)
+                }
+                val url = pollRes.getOrNull()
+                if (!url.isNullOrBlank()) {
+                    val tick = PlatformBridge.currentTimeMillis()
+                    val bustedUrl = if (url.contains("?")) "$url&tick=$tick" else "$url?tick=$tick"
+                    val imgRes = PlatformBridge.cloudDownloadBytes(bustedUrl)
+                    imgRes.onSuccess { bytes ->
+                        val timeText = PlatformBridge.formatClockTime(PlatformBridge.currentTimeMillis())
+                        _uiState.update {
+                            it.copy(
+                                cloud = it.cloud.copy(
+                                    snapshotState = CloudSnapshotState.Loaded(
+                                        imageUrl = url,
+                                        imageBytes = bytes,
+                                        capturedAtText = timeText
+                                    )
+                                ),
+                                toastMessage = "已获取电视远程截屏"
+                            )
+                        }
+                        appendLog(LogDirection.RX, "远程截屏获取成功", "${bytes.size} bytes")
+                        return@launch
+                    }.onFailure { dlErr ->
+                        val msg = dlErr.message ?: "下载截屏图片失败"
+                        _uiState.update {
+                            it.copy(cloud = it.cloud.copy(snapshotState = CloudSnapshotState.Error(msg)))
+                        }
+                        appendLog(LogDirection.ERR, "远程截屏图片下载失败", msg)
+                        return@launch
+                    }
+                }
+                if (attempt < SNAPSHOT_MAX_ATTEMPTS) {
+                    delay(SNAPSHOT_RETRY_INTERVAL_MS)
+                }
+            }
+            val timeoutMsg = "等待电视上传远程截屏超时（已轮询 $SNAPSHOT_MAX_ATTEMPTS 次），请稍后重试"
+            _uiState.update {
+                it.copy(
+                    cloud = it.cloud.copy(snapshotState = CloudSnapshotState.Error(timeoutMsg)),
+                    toastMessage = timeoutMsg
+                )
+            }
+            appendLog(LogDirection.ERR, "远程截屏轮询超时", "deviceId=${device.deviceId}")
+        }
+    }
+
+    fun cloudRemotePowerOff() {
+        val device = _uiState.value.cloud.selectedDevice
+        if (device == null) {
+            _uiState.update { it.copy(toastMessage = "请先选择一台远程电视") }
+            return
+        }
+        if (!device.isOnline) {
+            _uiState.update { it.copy(toastMessage = "设备当前离线，官方协议暂不支持远程开机") }
+            return
+        }
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
+        appendLog(LogDirection.TX, "发送远程关机指令 (actionType=002)", "deviceId=${device.deviceId}")
+        scope.launch {
+            val res = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudRemotePowerOff(sess, device.deviceId)
+            }
+            res.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(isOperating = false),
+                        toastMessage = "已向 ${device.displayName} 下发远程关机指令"
+                    )
+                }
+                appendLog(LogDirection.RX, "远程关机指令下发成功", device.displayName)
+            }.onFailure { err ->
+                val msg = err.message ?: "远程关机失败"
+                _uiState.update {
+                    it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = msg)
+                }
+                appendLog(LogDirection.ERR, "远程关机失败", msg)
+            }
+        }
+    }
+
+    fun cloudRemotePlayUrl(videoUrl: String) {
+        val device = _uiState.value.cloud.selectedDevice
+        if (device == null) {
+            _uiState.update { it.copy(toastMessage = "请先选择一台远程电视") }
+            return
+        }
+        val cleanUrl = videoUrl.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            _uiState.update { it.copy(toastMessage = "请输入 http:// 或 https:// 开头的视频链接") }
+            return
+        }
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
+        appendLog(LogDirection.TX, "发送远程播控推送 (actionType=004)", "deviceId=${device.deviceId} url=$cleanUrl")
+        scope.launch {
+            val res = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudRemotePlayUrl(sess, device.deviceId, cleanUrl)
+            }
+            res.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(isOperating = false),
+                        toastMessage = "已向 ${device.displayName} 推送远程播放链接"
+                    )
+                }
+                appendLog(LogDirection.RX, "远程播放链接推送成功", device.displayName)
+            }.onFailure { err ->
+                val msg = err.message ?: "远程推送播放失败"
+                _uiState.update {
+                    it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = msg)
+                }
+                appendLog(LogDirection.ERR, "远程推送播放失败", msg)
+            }
+        }
+    }
+
+    fun cloudBindTvDevice(qrOrDeviceId: String) {
+        val parsed = CloudQrParser.extractTvDeviceId(qrOrDeviceId)
+        if (parsed.isFailure) {
+            _uiState.update { it.copy(toastMessage = parsed.exceptionOrNull()?.message ?: "无效的绑定参数") }
+            return
+        }
+        val tvDeviceId = parsed.getOrThrow()
+        val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
+        appendLog(LogDirection.TX, "绑定远程电视", "familyId=$familyId deviceId=$tvDeviceId")
+        scope.launch {
+            val res = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudBindTvDevice(sess, familyId, tvDeviceId)
+            }
+            res.onSuccess { updatedFamily ->
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(
+                            familyInfo = updatedFamily,
+                            selectedDeviceId = tvDeviceId,
+                            isOperating = false
+                        ),
+                        toastMessage = "已绑定远程电视 ($tvDeviceId)"
+                    )
+                }
+                appendLog(LogDirection.RX, "远程电视绑定成功", "devices=${updatedFamily.devices.size}")
+            }.onFailure { err ->
+                val msg = err.message ?: "绑定电视失败"
+                _uiState.update {
+                    it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = msg)
+                }
+                appendLog(LogDirection.ERR, "绑定远程电视失败", msg)
+            }
+        }
+    }
+
+    fun cloudRemoveTvDevice(tvDeviceId: String) {
+        val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
+        if (familyId.isBlank()) return
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
+        scope.launch {
+            val res = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudRemoveTvDevice(sess, familyId, tvDeviceId)
+            }
+            res.onSuccess {
+                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = "已解绑远程电视") }
+                appendLog(LogDirection.SYS, "已解绑远程电视", tvDeviceId)
+                cloudRefreshFamilyInfo(silent = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "解绑失败"
+                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = msg) }
+                appendLog(LogDirection.ERR, "解绑远程电视失败", msg)
+            }
+        }
+    }
+
+    fun cloudAcceptInvite(inviteCode: String) {
+        val clean = inviteCode.trim()
+        if (clean.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "请输入家庭邀请码") }
+            return
+        }
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
+        scope.launch {
+            val res = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudAcceptFamilyInvite(sess, clean)
+            }
+            res.onSuccess {
+                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = "已成功加入家庭，正在同步设备") }
+                appendLog(LogDirection.SYS, "通过邀请码加入家庭成功")
+                cloudRefreshFamilyInfo(silent = true)
+            }.onFailure { err ->
+                val msg = err.message ?: "加入家庭失败"
+                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = msg) }
+                appendLog(LogDirection.ERR, "通过邀请码加入家庭失败", msg)
+            }
+        }
+    }
+
+    fun cloudCreateInvite() {
+        val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
+        if (familyId.isBlank()) {
+            _uiState.update { it.copy(toastMessage = "当前尚未加入任何家庭，请先绑定一台电视") }
+            return
+        }
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
+        scope.launch {
+            val res = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudCreateFamilyInvite(sess, familyId)
+            }
+            res.onSuccess { code ->
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(isOperating = false, inviteCode = code),
+                        toastMessage = "已生成家庭邀请码：${code.code}"
+                    )
+                }
+                appendLog(LogDirection.RX, "生成家庭邀请码", code.code)
+            }.onFailure { err ->
+                val msg = err.message ?: "生成邀请码失败"
+                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = msg) }
+                appendLog(LogDirection.ERR, "生成邀请码失败", msg)
+            }
+        }
+    }
+
+    fun cloudUpdateFamilyName(newName: String) {
+        val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
+        val clean = newName.trim()
+        if (familyId.isBlank() || clean.isEmpty()) return
+        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
+        scope.launch {
+            val res = executeWithCloudAutoRefresh { sess ->
+                PlatformBridge.cloudUpdateFamilyName(sess, familyId, clean)
+            }
+            res.onSuccess { updated ->
+                _uiState.update {
+                    it.copy(
+                        cloud = it.cloud.copy(isOperating = false, familyInfo = updated),
+                        toastMessage = "家庭名称已更新为：$clean"
+                    )
+                }
+                appendLog(LogDirection.SYS, "更新家庭名称", clean)
+            }.onFailure { err ->
+                val msg = err.message ?: "更新家庭名称失败"
+                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false), toastMessage = msg) }
+                appendLog(LogDirection.ERR, "更新家庭名称失败", msg)
+            }
+        }
+    }
+
+    private suspend fun <T> executeWithCloudAutoRefresh(
+        block: suspend (TclAccountSession) -> Result<T>
+    ): Result<T> {
+        val current = _uiState.value.cloud.session
+            ?: return Result.failure(IllegalStateException("请先登录 TCL 账号"))
+        val first = block(current)
+        if (first.isSuccess) return first
+
+        val err = first.exceptionOrNull()
+        val msg = err?.message.orEmpty()
+        val maybeExpired = msg.contains("401") ||
+            msg.contains("token", ignoreCase = true) ||
+            msg.contains("重新登录") ||
+            msg.contains("过期")
+
+        if (maybeExpired && current.refreshToken.isNotBlank()) {
+            appendLog(LogDirection.SYS, "检测到 Token 失效，自动刷新凭证后重试")
+            val refreshed = PlatformBridge.cloudRefreshToken(current)
+            if (refreshed.isSuccess) {
+                val newSession = refreshed.getOrThrow()
+                PlatformBridge.saveCloudSession(newSession)
+                _uiState.update { it.copy(cloud = it.cloud.copy(session = newSession)) }
+                return block(newSession)
+            }
+        }
+        return first
+    }
+
+    private fun maskPhone(phone: String): String {
+        return if (phone.length >= 7) "${phone.take(3)}****${phone.takeLast(4)}" else phone
+    }
+
     fun dispose() {
+        snapshotJob?.cancel()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)
         commandChannel.close()
@@ -747,5 +1265,7 @@ class TcastController {
         private const val HEARTBEAT_INTERVAL_MS = 5_000L
         private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
         private const val AUTO_RECONNECT_COOLDOWN_MS = 5_000L
+        private const val SNAPSHOT_MAX_ATTEMPTS = 8
+        private const val SNAPSHOT_RETRY_INTERVAL_MS = 2_500L
     }
 }

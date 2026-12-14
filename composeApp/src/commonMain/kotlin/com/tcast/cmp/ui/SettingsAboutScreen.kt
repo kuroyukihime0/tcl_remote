@@ -839,6 +839,15 @@ private fun RepoAndChangelogCard(
         )
         Spacer(Modifier.height(8.dp))
         ChangelogMiniBlock(
+            version = "v1.2.0",
+            notes = listOf(
+                "新增「远控」主标签页，完整接入 TCL 鸿鹄账号加密登录与本地凭证持久化（支持自动刷新续期与手动导入凭证）",
+                "完整实现官方广域网家庭远控双层签名协议：支持已绑定电视列表同步、远程实时截屏预览、远程关机与远程链接推流播放",
+                "支持电视远程二维码 (qrtype=1) / deviceId 绑定、解绑、家庭改名及家庭邀请码生成与加入"
+            )
+        )
+        Spacer(Modifier.height(10.dp))
+        ChangelogMiniBlock(
             version = "v1.1.0",
             notes = listOf(
                 "新增「设置与关于」主标签页，支持外观主题、启动自动扫描、自动回连及本机上报名称配置",

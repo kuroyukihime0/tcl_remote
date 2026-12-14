@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-14
+
+### Added
+- 新增 **远程控制（远控）** 主标签页（与局域网「遥控」并列，局域网遥控与 APK 推送仍保持零账号登录依赖）。
+- 完整复现 TCL 鸿鹄账号加密登录体系（`https://ch.account.tcl.com`）：
+  - 支持拉取服务端 RSA 公钥、随机 32 位 AES-256-CBC 请求体加密与响应体自动解密，以及对加密载荷计算的 `TCL1-HMAC-SHA256` 网关签名；
+  - 支持手机号/账号 + 密码登录、手动导入已有凭证、凭证本地持久化（Android `SharedPreferences` / Desktop `~/.tcastdeck/cloud_account.properties`）、Token 过期自动 `refreshToken` 续期与退出登录。
+- 完整复现官方广域网家庭远控双层签名协议（`https://tcast-o.api.leiniao.com/tcast/family/v1/*`，外层 `TCL1-HMAC-SHA256` + 内层有序 JSON `MD5` 签名 + `TCL-Authorization`）：
+  - **已绑定远程电视管理**：自动同步家庭信息、在线状态（`status == "1"`）、电视列表与成员角色；
+  - **远程实时截屏预览**：触发 `actionType="003"` 并按官方时序轮询 `getSnapshot`（1s 后最多 8×2.5s），跨端原生解码显示电视实时画面并支持浏览器查看原图；
+  - **远程关机**：支持对在线电视下发 `actionType="002"` 关机指令（含二次确认弹窗与离线防误触拦截）；
+  - **远程推送播放**：支持 `actionType="004"` 推送网络视频链接至电视端起播；
+  - **家庭与绑定管理**：支持解析电视端远程绑定二维码（`qrtype=1` + `deviceId`）或直接输入 `deviceId` 绑定电视、解绑电视、修改家庭名称、生成家庭邀请码及输入邀请码加入他人家庭。
+
 ## [1.1.0] - 2026-12-14
 
 ### Added
@@ -34,6 +48,7 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.1.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.0...develop
+[1.2.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/kuroyukihime0/tcl_remote/compare/8c3112b...v1.1.0
 [1.0.0]: https://github.com/kuroyukihime0/tcl_remote/commit/8c3112b
