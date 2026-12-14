@@ -104,6 +104,7 @@ import com.tcast.cmp.protocol.ConnectionState
 import com.tcast.cmp.protocol.TcastController
 import com.tcast.cmp.protocol.TcastUiState
 import com.tcast.cmp.protocol.ThemeMode
+import com.tcast.cmp.protocol.VersionComparator
 import com.tcast.cmp.theme.DesktopRail
 import com.tcast.cmp.theme.DeviceCenterPill
 import com.tcast.cmp.theme.FloatingBottomDock
@@ -379,14 +380,18 @@ fun App(
 
             val promptRelease = state.updatePromptRelease
             if (promptRelease != null && lanShot == null) {
+                val isPromptIgnored = state.settings.ignoredUpdateVersion.isNotBlank() &&
+                    VersionComparator.compare(promptRelease.versionName, state.settings.ignoredUpdateVersion) == 0
                 UpdateAvailableDialog(
                     release = promptRelease,
                     downloadState = state.updateDownloadState,
+                    isVersionIgnored = isPromptIgnored,
                     onDownloadAndInstall = { controller.downloadAndInstallUpdate() },
                     onCancelDownload = { controller.cancelUpdateDownload() },
                     onInstallDownloaded = { controller.installDownloadedUpdate() },
                     onOpenUrl = { controller.openExternalUrl(it) },
                     onIgnoreVersion = { controller.ignoreUpdateVersion(promptRelease) },
+                    onClearIgnoreVersion = { controller.clearIgnoredUpdateVersion() },
                     onDismiss = { controller.dismissUpdatePrompt() }
                 )
             }
@@ -398,11 +403,13 @@ fun App(
 private fun UpdateAvailableDialog(
     release: GitHubReleaseInfo,
     downloadState: AppUpdateDownloadState,
+    isVersionIgnored: Boolean,
     onDownloadAndInstall: () -> Unit,
     onCancelDownload: () -> Unit,
     onInstallDownloaded: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onIgnoreVersion: () -> Unit,
+    onClearIgnoreVersion: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val ext = TcastThemeTokens.colors
@@ -565,7 +572,7 @@ private fun UpdateAvailableDialog(
                         horizontalArrangement = Arrangement.Start
                     ) {
                         TextButton(
-                            onClick = onIgnoreVersion,
+                            onClick = if (isVersionIgnored) onClearIgnoreVersion else onIgnoreVersion,
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Icon(
@@ -576,7 +583,7 @@ private fun UpdateAvailableDialog(
                             )
                             Spacer(Modifier.width(5.dp))
                             Text(
-                                text = "忽略此版本更新",
+                                text = if (isVersionIgnored) "已忽略自动提示（点击恢复）" else "忽略此版本更新",
                                 fontSize = 12.sp,
                                 color = ext.textSecondary
                             )
