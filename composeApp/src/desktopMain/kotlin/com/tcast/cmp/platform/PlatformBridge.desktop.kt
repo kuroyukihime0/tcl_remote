@@ -1,10 +1,16 @@
 package com.tcast.cmp.platform
 
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import com.tcast.cmp.protocol.AppSettings
+import com.tcast.cmp.protocol.CloudFamilyInfo
+import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
+import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
+import org.jetbrains.skia.Image as SkiaImage
 import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.Frame
@@ -13,6 +19,7 @@ import java.net.InetAddress
 import java.net.URI
 import java.util.Locale
 import java.util.Properties
+import java.util.UUID
 import javax.swing.SwingUtilities
 
 actual object PlatformBridge {
@@ -28,6 +35,10 @@ actual object PlatformBridge {
 
     private val settingsFile: File by lazy {
         File(configDir, "settings.properties")
+    }
+
+    private val cloudAccountFile: File by lazy {
+        File(configDir, "cloud_account.properties")
     }
 
     actual fun getDeviceName(): String {
@@ -170,4 +181,140 @@ actual object PlatformBridge {
         currentVersion = currentVersion,
         isAndroid = false
     )
+
+    private fun loadCloudProps(): Properties {
+        val props = Properties()
+        if (cloudAccountFile.exists()) {
+            runCatching { cloudAccountFile.inputStream().use { props.load(it) } }
+        }
+        return props
+    }
+
+    private fun storeCloudProps(props: Properties) {
+        runCatching {
+            cloudAccountFile.outputStream().use { props.store(it, "TcastDeck TCL Cloud Account") }
+        }
+    }
+
+    actual fun getClientDeviceId(): String {
+        val props = loadCloudProps()
+        val existing = props.getProperty("clientDeviceId").orEmpty().trim()
+        if (existing.isNotEmpty()) return existing
+        val generated = UUID.randomUUID().toString().replace("-", "")
+        props.setProperty("clientDeviceId", generated)
+        storeCloudProps(props)
+        return generated
+    }
+
+    actual fun loadCloudSession(): TclAccountSession? {
+        val props = loadCloudProps()
+        val accountId = props.getProperty("accountId").orEmpty().trim()
+        val token = props.getProperty("token").orEmpty().trim()
+        if (accountId.isEmpty() || token.isEmpty()) return null
+        return TclAccountSession(
+            accountId = accountId,
+            token = token,
+            refreshToken = props.getProperty("refreshToken").orEmpty(),
+            phone = props.getProperty("phone").orEmpty(),
+            nickname = props.getProperty("nickname").orEmpty(),
+            avatar = props.getProperty("avatar").orEmpty(),
+            loginTimeMs = props.getProperty("loginTimeMs")?.toLongOrNull() ?: 0L
+        )
+    }
+
+    actual fun saveCloudSession(session: TclAccountSession) {
+        val props = loadCloudProps().apply {
+            setProperty("accountId", session.accountId)
+            setProperty("token", session.token)
+            setProperty("refreshToken", session.refreshToken)
+            setProperty("phone", session.phone)
+            setProperty("nickname", session.nickname)
+            setProperty("avatar", session.avatar)
+            setProperty("loginTimeMs", session.loginTimeMs.toString())
+        }
+        storeCloudProps(props)
+    }
+
+    actual fun clearCloudSession() {
+        val props = loadCloudProps().apply {
+            remove("accountId")
+            remove("token")
+            remove("refreshToken")
+            remove("phone")
+            remove("nickname")
+            remove("avatar")
+            remove("loginTimeMs")
+        }
+        storeCloudProps(props)
+    }
+
+    actual fun decodeImageBitmap(bytes: ByteArray): ImageBitmap? {
+        return runCatching {
+            SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap()
+        }.getOrNull()
+    }
+
+    actual suspend fun cloudLoginWithPassword(phone: String, password: String): Result<TclAccountSession> =
+        TclCloudApiClient.loginWithPassword(phone, password, getClientDeviceId())
+
+    actual suspend fun cloudRefreshToken(session: TclAccountSession): Result<TclAccountSession> =
+        TclCloudApiClient.refreshToken(session, getClientDeviceId())
+
+    actual suspend fun cloudFetchUserInfo(session: TclAccountSession): Result<TclAccountSession> =
+        TclCloudApiClient.fetchUserInfo(session, getClientDeviceId())
+
+    actual suspend fun cloudLogout(session: TclAccountSession): Result<Unit> =
+        TclCloudApiClient.logout(session, getClientDeviceId())
+
+    actual suspend fun cloudReportEquipment(session: TclAccountSession): Result<Unit> =
+        TclCloudApiClient.reportEquipment(session, getClientDeviceId(), getDeviceName())
+
+    actual suspend fun cloudGetFamilyInfo(session: TclAccountSession, familyId: String?): Result<CloudFamilyInfo> =
+        TclCloudApiClient.getFamilyInfo(session, getClientDeviceId(), getDeviceName(), familyId)
+
+    actual suspend fun cloudBindTvDevice(
+        session: TclAccountSession,
+        familyId: String,
+        tvDeviceId: String
+    ): Result<CloudFamilyInfo> =
+        TclCloudApiClient.bindTvDevice(session, getClientDeviceId(), getDeviceName(), familyId, tvDeviceId)
+
+    actual suspend fun cloudRemoveTvDevice(
+        session: TclAccountSession,
+        familyId: String,
+        tvDeviceId: String
+    ): Result<Unit> =
+        TclCloudApiClient.removeTvDevice(session, getClientDeviceId(), getDeviceName(), familyId, tvDeviceId)
+
+    actual suspend fun cloudAcceptFamilyInvite(session: TclAccountSession, inviteCode: String): Result<Unit> =
+        TclCloudApiClient.acceptFamilyInvite(session, getClientDeviceId(), getDeviceName(), inviteCode)
+
+    actual suspend fun cloudCreateFamilyInvite(session: TclAccountSession, familyId: String): Result<CloudInviteCode> =
+        TclCloudApiClient.createFamilyInvite(session, getClientDeviceId(), getDeviceName(), familyId)
+
+    actual suspend fun cloudUpdateFamilyName(
+        session: TclAccountSession,
+        familyId: String,
+        newName: String
+    ): Result<CloudFamilyInfo> =
+        TclCloudApiClient.updateFamilyName(session, getClientDeviceId(), getDeviceName(), familyId, newName)
+
+    actual suspend fun cloudRemotePowerOff(session: TclAccountSession, tvDeviceId: String): Result<Unit> =
+        TclCloudApiClient.remotePowerOff(session, getClientDeviceId(), getDeviceName(), tvDeviceId)
+
+    actual suspend fun cloudTriggerRemoteSnapshot(session: TclAccountSession, tvDeviceId: String): Result<Unit> =
+        TclCloudApiClient.triggerRemoteSnapshot(session, getClientDeviceId(), getDeviceName(), tvDeviceId)
+
+    actual suspend fun cloudPollRemoteSnapshotUrl(session: TclAccountSession, tvDeviceId: String): Result<String?> =
+        TclCloudApiClient.pollRemoteSnapshotUrl(session, getClientDeviceId(), getDeviceName(), tvDeviceId)
+
+    actual suspend fun cloudDownloadBytes(url: String): Result<ByteArray> =
+        TclCloudApiClient.downloadBytes(url)
+
+    actual suspend fun cloudRemotePlayUrl(
+        session: TclAccountSession,
+        tvDeviceId: String,
+        videoUrl: String
+    ): Result<Unit> =
+        TclCloudApiClient.remotePlayUrl(session, getClientDeviceId(), getDeviceName(), tvDeviceId, videoUrl)
 }

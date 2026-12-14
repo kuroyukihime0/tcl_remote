@@ -1,0 +1,1446 @@
+package com.tcast.cmp.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.CastConnected
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ScreenshotMonitor
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tcast.cmp.platform.PlatformBridge
+import com.tcast.cmp.protocol.CloudRemoteUiState
+import com.tcast.cmp.protocol.CloudSnapshotState
+import com.tcast.cmp.protocol.CloudTvDevice
+import com.tcast.cmp.protocol.TclAccountSession
+import com.tcast.cmp.theme.AccentIconBadge
+import com.tcast.cmp.theme.DsmgrSegmentedControl
+import com.tcast.cmp.theme.SoftCard
+import com.tcast.cmp.theme.StatusPill
+import com.tcast.cmp.theme.TcastRadii
+import com.tcast.cmp.theme.TcastThemeTokens
+
+@Composable
+fun CloudRemoteScreen(
+    cloudState: CloudRemoteUiState,
+    isWide: Boolean,
+    onLoginWithPassword: (phone: String, password: String) -> Unit,
+    onImportManualSession: (accountId: String, token: String, refreshToken: String) -> Unit,
+    onRefreshSession: () -> Unit,
+    onLogout: () -> Unit,
+    onRefreshFamily: () -> Unit,
+    onSelectDevice: (String) -> Unit,
+    onCaptureSnapshot: () -> Unit,
+    onRemotePowerOff: () -> Unit,
+    onRemotePlayUrl: (String) -> Unit,
+    onBindTvDevice: (String) -> Unit,
+    onRemoveTvDevice: (String) -> Unit,
+    onAcceptInvite: (String) -> Unit,
+    onCreateInvite: () -> Unit,
+    onUpdateFamilyName: (String) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    bottomPadding: Dp
+) {
+    if (!cloudState.isLoggedIn) {
+        CloudLoginView(
+            cloudState = cloudState,
+            isWide = isWide,
+            onLoginWithPassword = onLoginWithPassword,
+            onImportManualSession = onImportManualSession,
+            bottomPadding = bottomPadding
+        )
+    } else {
+        CloudLoggedInView(
+            cloudState = cloudState,
+            isWide = isWide,
+            onRefreshSession = onRefreshSession,
+            onLogout = onLogout,
+            onRefreshFamily = onRefreshFamily,
+            onSelectDevice = onSelectDevice,
+            onCaptureSnapshot = onCaptureSnapshot,
+            onRemotePowerOff = onRemotePowerOff,
+            onRemotePlayUrl = onRemotePlayUrl,
+            onBindTvDevice = onBindTvDevice,
+            onRemoveTvDevice = onRemoveTvDevice,
+            onAcceptInvite = onAcceptInvite,
+            onCreateInvite = onCreateInvite,
+            onUpdateFamilyName = onUpdateFamilyName,
+            onOpenUrl = onOpenUrl,
+            bottomPadding = bottomPadding
+        )
+    }
+}
+
+@Composable
+private fun CloudLoginView(
+    cloudState: CloudRemoteUiState,
+    isWide: Boolean,
+    onLoginWithPassword: (String, String) -> Unit,
+    onImportManualSession: (String, String, String) -> Unit,
+    bottomPadding: Dp
+) {
+    val ext = TcastThemeTokens.colors
+    var phone by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var showManualImport by remember { mutableStateOf(false) }
+    var manualAccountId by remember { mutableStateOf("") }
+    var manualToken by remember { mutableStateOf("") }
+    var manualRefreshToken by remember { mutableStateOf("") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomPadding + 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        if (isWide) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        LoginFormCard(
+                            phone = phone,
+                            onPhoneChange = { phone = it },
+                            password = password,
+                            onPasswordChange = { password = it },
+                            showPassword = showPassword,
+                            onToggleShowPassword = { showPassword = !showPassword },
+                            isLoading = cloudState.isLoggingIn,
+                            errorMessage = cloudState.loginError,
+                            onSubmit = { onLoginWithPassword(phone, password) }
+                        )
+                        ManualTokenImportCard(
+                            expanded = showManualImport,
+                            onToggleExpand = { showManualImport = !showManualImport },
+                            accountId = manualAccountId,
+                            onAccountIdChange = { manualAccountId = it },
+                            token = manualToken,
+                            onTokenChange = { manualToken = it },
+                            refreshToken = manualRefreshToken,
+                            onRefreshTokenChange = { manualRefreshToken = it },
+                            isLoading = cloudState.isLoggingIn,
+                            onImport = { onImportManualSession(manualAccountId, manualToken, manualRefreshToken) }
+                        )
+                    }
+                    Column(modifier = Modifier.weight(0.9f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        CloudCapabilityInfoCard()
+                    }
+                }
+            }
+        } else {
+            item {
+                LoginFormCard(
+                    phone = phone,
+                    onPhoneChange = { phone = it },
+                    password = password,
+                    onPasswordChange = { password = it },
+                    showPassword = showPassword,
+                    onToggleShowPassword = { showPassword = !showPassword },
+                    isLoading = cloudState.isLoggingIn,
+                    errorMessage = cloudState.loginError,
+                    onSubmit = { onLoginWithPassword(phone, password) }
+                )
+            }
+            item {
+                ManualTokenImportCard(
+                    expanded = showManualImport,
+                    onToggleExpand = { showManualImport = !showManualImport },
+                    accountId = manualAccountId,
+                    onAccountIdChange = { manualAccountId = it },
+                    token = manualToken,
+                    onTokenChange = { manualToken = it },
+                    refreshToken = manualRefreshToken,
+                    onRefreshTokenChange = { manualRefreshToken = it },
+                    isLoading = cloudState.isLoggingIn,
+                    onImport = { onImportManualSession(manualAccountId, manualToken, manualRefreshToken) }
+                )
+            }
+            item {
+                CloudCapabilityInfoCard()
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoginFormCard(
+    phone: String,
+    onPhoneChange: (String) -> Unit,
+    password: String,
+    onPasswordChange: (String) -> Unit,
+    showPassword: Boolean,
+    onToggleShowPassword: () -> Unit,
+    isLoading: Boolean,
+    errorMessage: String?,
+    onSubmit: () -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        CloudSectionHeader(
+            icon = Icons.Rounded.Public,
+            tint = ext.semanticViolet,
+            title = "登录 TCL 账号",
+            subtitle = "凭证将持久化保存在本地，用于广域网远程控制"
+        )
+        Spacer(Modifier.height(14.dp))
+
+        OutlinedTextField(
+            value = phone,
+            onValueChange = onPhoneChange,
+            label = { Text("手机号 / TCL 账号") },
+            placeholder = { Text("例如 13800138000") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+            shape = RoundedCornerShape(TcastRadii.sm),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(10.dp))
+
+        OutlinedTextField(
+            value = password,
+            onValueChange = onPasswordChange,
+            label = { Text("登录密码") },
+            singleLine = true,
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            trailingIcon = {
+                IconButton(onClick = onToggleShowPassword) {
+                    Icon(
+                        imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showPassword) "隐藏密码" else "显示密码",
+                        tint = ext.textSecondary
+                    )
+                }
+            },
+            shape = RoundedCornerShape(TcastRadii.sm),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        if (!errorMessage.isNullOrBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(TcastRadii.xs))
+                    .background(ext.semanticRed.copy(alpha = 0.10f))
+                    .border(1.dp, ext.semanticRed.copy(alpha = 0.35f), RoundedCornerShape(TcastRadii.xs))
+                    .padding(10.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.ErrorOutline, null, tint = ext.semanticRed, modifier = Modifier.size(17.dp))
+                Text(
+                    text = errorMessage,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = ext.semanticRed
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        Button(
+            onClick = onSubmit,
+            enabled = !isLoading && phone.isNotBlank() && password.isNotBlank(),
+            shape = CircleShape,
+            colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+            contentPadding = PaddingValues(vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = Color.White
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("正在加密登录...", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            } else {
+                Icon(Icons.AutoMirrored.Rounded.Login, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("登录并保存凭证", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "采用官方鸿鹄账号 RSA + AES-256-CBC 加密通道直连 ch.account.tcl.com，局域网遥控与 APK 推送无需登录。",
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            color = ext.textSecondary
+        )
+    }
+}
+
+@Composable
+private fun ManualTokenImportCard(
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    accountId: String,
+    onAccountIdChange: (String) -> Unit,
+    token: String,
+    onTokenChange: (String) -> Unit,
+    refreshToken: String,
+    onRefreshTokenChange: (String) -> Unit,
+    isLoading: Boolean,
+    onImport: () -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleExpand),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CloudSectionHeader(
+                icon = Icons.Rounded.Key,
+                tint = ext.accentCyan,
+                title = "手动导入已有凭证（高级）",
+                subtitle = "若密码登录触发风控，可直接填入 AccountID 与 Token",
+                modifier = Modifier.weight(1f)
+            )
+            StatusPill(
+                label = if (expanded) "收起" else "展开",
+                tint = ext.accentCyan,
+                leadingDot = false
+            )
+        }
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier.padding(top = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = accountId,
+                    onValueChange = onAccountIdChange,
+                    label = { Text("AccountID (userId)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(TcastRadii.sm),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = token,
+                    onValueChange = onTokenChange,
+                    label = { Text("AccessToken (JWT)") },
+                    maxLines = 3,
+                    shape = RoundedCornerShape(TcastRadii.sm),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = refreshToken,
+                    onValueChange = onRefreshTokenChange,
+                    label = { Text("RefreshToken（可选，用于自动续期）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(TcastRadii.sm),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = onImport,
+                    enabled = !isLoading && accountId.isNotBlank() && token.isNotBlank(),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, ext.accentCyan),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("导入并保存凭证", color = ext.accentCyan, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudCapabilityInfoCard() {
+    val ext = TcastThemeTokens.colors
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        CloudSectionHeader(
+            icon = Icons.Rounded.Info,
+            tint = ext.primaryBlue,
+            title = "官方广域网远程控制说明",
+            subtitle = "基于 tcast-o.api.leiniao.com 双层签名协议"
+        )
+        Spacer(Modifier.height(12.dp))
+        val items = listOf(
+            "远程实时截屏预览：下发 actionType=003 指令并轮询获取电视当前画面",
+            "远程一键关机：对在线电视下发 actionType=002 关机指令（官方协议不支持远程开机）",
+            "远程推送播放：通过 actionType=004 向电视推送网络视频链接起播",
+            "家庭与设备管理：通过电视远程二维码 (qrtype=1) 绑定电视、生成或接受家庭邀请码",
+            "注：方向键、音量、文字输入与本地 APK 推送仅在局域网 TCP 6553 下可用，请使用「遥控」「应用」标签页"
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            items.forEach { text ->
+                Text(
+                    text = "• $text",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = ext.textSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudLoggedInView(
+    cloudState: CloudRemoteUiState,
+    isWide: Boolean,
+    onRefreshSession: () -> Unit,
+    onLogout: () -> Unit,
+    onRefreshFamily: () -> Unit,
+    onSelectDevice: (String) -> Unit,
+    onCaptureSnapshot: () -> Unit,
+    onRemotePowerOff: () -> Unit,
+    onRemotePlayUrl: (String) -> Unit,
+    onBindTvDevice: (String) -> Unit,
+    onRemoveTvDevice: (String) -> Unit,
+    onAcceptInvite: (String) -> Unit,
+    onCreateInvite: () -> Unit,
+    onUpdateFamilyName: (String) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    bottomPadding: Dp
+) {
+    var selectedSubTab by remember { mutableStateOf(0) }
+    var showPowerOffConfirm by remember { mutableStateOf(false) }
+    var pendingRemoveDevice by remember { mutableStateOf<CloudTvDevice?>(null) }
+
+    val session = cloudState.session ?: return
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            DsmgrSegmentedControl(
+                options = listOf("远程控制", "家庭与绑定"),
+                selectedIndex = selectedSubTab,
+                onSelect = { selectedSubTab = it },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = bottomPadding + 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            item {
+                AccountBannerCard(
+                    session = session,
+                    isBusy = cloudState.isOperating,
+                    onRefreshSession = onRefreshSession,
+                    onLogout = onLogout
+                )
+            }
+
+            if (selectedSubTab == 0) {
+                if (isWide) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                BoundDeviceSelectorCard(
+                                    cloudState = cloudState,
+                                    onRefreshFamily = onRefreshFamily,
+                                    onSelectDevice = onSelectDevice,
+                                    onGoToBindTab = { selectedSubTab = 1 }
+                                )
+                                CloudActionsCard(
+                                    device = cloudState.selectedDevice,
+                                    isOperating = cloudState.isOperating,
+                                    onRequestPowerOff = { showPowerOffConfirm = true },
+                                    onRemotePlayUrl = onRemotePlayUrl
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                SnapshotPreviewCard(
+                                    device = cloudState.selectedDevice,
+                                    snapshotState = cloudState.snapshotState,
+                                    onCaptureSnapshot = onCaptureSnapshot,
+                                    onOpenUrl = onOpenUrl
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    item {
+                        BoundDeviceSelectorCard(
+                            cloudState = cloudState,
+                            onRefreshFamily = onRefreshFamily,
+                            onSelectDevice = onSelectDevice,
+                            onGoToBindTab = { selectedSubTab = 1 }
+                        )
+                    }
+                    item {
+                        SnapshotPreviewCard(
+                            device = cloudState.selectedDevice,
+                            snapshotState = cloudState.snapshotState,
+                            onCaptureSnapshot = onCaptureSnapshot,
+                            onOpenUrl = onOpenUrl
+                        )
+                    }
+                    item {
+                        CloudActionsCard(
+                            device = cloudState.selectedDevice,
+                            isOperating = cloudState.isOperating,
+                            onRequestPowerOff = { showPowerOffConfirm = true },
+                            onRemotePlayUrl = onRemotePlayUrl
+                        )
+                    }
+                }
+            } else {
+                item {
+                    BindAndInviteCard(
+                        isOperating = cloudState.isOperating,
+                        onBindTvDevice = onBindTvDevice,
+                        onAcceptInvite = onAcceptInvite
+                    )
+                }
+                item {
+                    FamilyManagementCard(
+                        cloudState = cloudState,
+                        onRefreshFamily = onRefreshFamily,
+                        onUpdateFamilyName = onUpdateFamilyName,
+                        onCreateInvite = onCreateInvite,
+                        onRequestRemoveDevice = { pendingRemoveDevice = it }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showPowerOffConfirm) {
+        val target = cloudState.selectedDevice
+        AlertDialog(
+            onDismissRequest = { showPowerOffConfirm = false },
+            title = { Text("确认远程关机？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "将向「${target?.displayName ?: "电视"}」下发广域网远程关机指令 (actionType=002)。\n注意：官方协议关机后不支持远程开机。"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPowerOffConfirm = false
+                        onRemotePowerOff()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TcastThemeTokens.colors.semanticRed)
+                ) {
+                    Text("确认关机")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPowerOffConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    val toRemove = pendingRemoveDevice
+    if (toRemove != null) {
+        AlertDialog(
+            onDismissRequest = { pendingRemoveDevice = null },
+            title = { Text("确认解绑远程电视？", fontWeight = FontWeight.Bold) },
+            text = { Text("将从家庭中移除「${toRemove.displayName}」(${toRemove.deviceId})，移除后需重新扫码绑定。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRemoveDevice = null
+                        onRemoveTvDevice(toRemove.deviceId)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = TcastThemeTokens.colors.semanticRed)
+                ) {
+                    Text("确认解绑")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveDevice = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AccountBannerCard(
+    session: TclAccountSession,
+    isBusy: Boolean,
+    onRefreshSession: () -> Unit,
+    onLogout: () -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            AccentIconBadge(
+                icon = Icons.Rounded.AccountCircle,
+                tint = ext.semanticViolet,
+                size = 42.dp,
+                iconSize = 24.dp
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = session.displayName,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ext.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "ID: ${session.accountId}" + if (session.phone.isNotBlank()) " · ${session.phone}" else "",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = ext.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onRefreshSession,
+                enabled = !isBusy
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "刷新登录凭证",
+                    tint = ext.primaryBlue
+                )
+            }
+            OutlinedButton(
+                onClick = onLogout,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.4f)),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = ext.semanticRed)
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.Logout, null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("退出", fontSize = 12.sp, maxLines = 1, softWrap = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoundDeviceSelectorCard(
+    cloudState: CloudRemoteUiState,
+    onRefreshFamily: () -> Unit,
+    onSelectDevice: (String) -> Unit,
+    onGoToBindTab: () -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    val devices = cloudState.familyInfo?.devices.orEmpty()
+    val selectedId = cloudState.selectedDevice?.deviceId
+
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CloudSectionHeader(
+                icon = Icons.Rounded.Tv,
+                tint = ext.primaryBlue,
+                title = "我的远程电视 (${devices.size})",
+                subtitle = cloudState.familyInfo?.name?.takeIf { it.isNotBlank() }?.let { "家庭：$it" }
+                    ?: "从云端拉取已绑定的 TCL 电视",
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = onRefreshFamily,
+                enabled = !cloudState.isLoadingFamily,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, ext.cardBorder),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                if (cloudState.isLoadingFamily) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(15.dp))
+                }
+                Spacer(Modifier.width(4.dp))
+                Text("刷新", fontSize = 12.sp, maxLines = 1, softWrap = false)
+            }
+        }
+
+        if (!cloudState.lastError.isNullOrBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = cloudState.lastError,
+                fontSize = 12.sp,
+                color = ext.semanticRed
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        if (devices.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(TcastRadii.sm))
+                    .background(ext.subtleSurface)
+                    .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.sm))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (cloudState.isLoadingFamily) "正在同步家庭设备列表..." else "当前账号暂未绑定远程电视",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ext.textPrimary
+                )
+                Text(
+                    text = "可切换到「家庭与绑定」输入电视远程二维码或家庭邀请码完成绑定。",
+                    fontSize = 12.sp,
+                    color = ext.textSecondary
+                )
+                OutlinedButton(
+                    onClick = onGoToBindTab,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, ext.primaryBlue)
+                ) {
+                    Text("前往绑定电视", fontSize = 12.sp, color = ext.primaryBlue)
+                }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                devices.forEach { dev ->
+                    val isSelected = dev.deviceId == selectedId
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(TcastRadii.sm))
+                            .clickable { onSelectDevice(dev.deviceId) },
+                        shape = RoundedCornerShape(TcastRadii.sm),
+                        color = if (isSelected) ext.primaryBlue.copy(alpha = ext.accentBadgeAlpha) else ext.subtleSurface,
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) ext.primaryBlue else ext.cardBorder
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (dev.isOnline) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                                contentDescription = null,
+                                tint = if (dev.isOnline) ext.semanticGreen else ext.textSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = dev.displayName,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ext.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("ID:${dev.deviceId}")
+                                        if (dev.ip.isNotBlank()) append(" · ${dev.ip}")
+                                    },
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = ext.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            StatusPill(
+                                label = if (dev.isOnline) "在线" else "离线",
+                                tint = if (dev.isOnline) ext.semanticGreen else ext.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SnapshotPreviewCard(
+    device: CloudTvDevice?,
+    snapshotState: CloudSnapshotState,
+    onCaptureSnapshot: () -> Unit,
+    onOpenUrl: (String) -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    val isCapturing = snapshotState is CloudSnapshotState.Capturing
+
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CloudSectionHeader(
+                icon = Icons.Rounded.ScreenshotMonitor,
+                tint = ext.accentCyan,
+                title = "电视实时截屏预览",
+                subtitle = "actionType=003 + getSnapshot 自动轮询",
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = onCaptureSnapshot,
+                enabled = device != null && device.isOnline && !isCapturing,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                if (isCapturing) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
+                    Spacer(Modifier.width(6.dp))
+                    Text("截屏中", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                } else {
+                    Text("立即截屏", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(TcastRadii.sm))
+                .background(ext.terminalCanvas)
+                .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.sm)),
+            contentAlignment = Alignment.Center
+        ) {
+            when (snapshotState) {
+                CloudSnapshotState.Idle -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ScreenshotMonitor,
+                            contentDescription = null,
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(34.dp)
+                        )
+                        Text(
+                            text = if (device == null) "请先选择一台远程电视"
+                            else if (!device.isOnline) "电视当前离线，上线后可获取实时画面"
+                            else "点击「立即截屏」远程预览电视画面",
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    }
+                }
+                is CloudSnapshotState.Capturing -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(16.dp)
+                    ) {
+                        CircularProgressIndicator(color = ext.accentCyan, strokeWidth = 2.5.dp)
+                        Text(
+                            text = if (snapshotState.attempt == 0) "已下发截屏指令，等待电视响应..."
+                            else "正在拉取电视截屏（第 ${snapshotState.attempt}/${snapshotState.maxAttempts} 次轮询）...",
+                            fontSize = 12.sp,
+                            color = Color(0xFFCBD5E1)
+                        )
+                    }
+                }
+                is CloudSnapshotState.Error -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(16.dp)
+                    ) {
+                        Icon(Icons.Rounded.ErrorOutline, null, tint = ext.semanticRed, modifier = Modifier.size(28.dp))
+                        Text(
+                            text = snapshotState.message,
+                            fontSize = 12.sp,
+                            color = Color(0xFFFCA5A5)
+                        )
+                    }
+                }
+                is CloudSnapshotState.Loaded -> {
+                    val bitmap = remember(snapshotState.imageBytes) {
+                        PlatformBridge.decodeImageBitmap(snapshotState.imageBytes)
+                    }
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = "电视远程截屏",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text(
+                            text = "截图已下载，但解码失败，可点击下方按钮在浏览器打开",
+                            fontSize = 12.sp,
+                            color = Color(0xFFCBD5E1),
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (snapshotState is CloudSnapshotState.Loaded) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "截取时间：${snapshotState.capturedAtText}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = ext.textSecondary
+                )
+                OutlinedButton(
+                    onClick = { onOpenUrl(snapshotState.imageUrl) },
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, ext.cardBorder),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("原图", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudActionsCard(
+    device: CloudTvDevice?,
+    isOperating: Boolean,
+    onRequestPowerOff: () -> Unit,
+    onRemotePlayUrl: (String) -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    var videoUrl by remember { mutableStateOf("") }
+
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        CloudSectionHeader(
+            icon = Icons.Rounded.CastConnected,
+            tint = ext.accentPurple,
+            title = "广域网远程指令",
+            subtitle = "电源控制 (002) 与网络视频远程推流播放 (004)"
+        )
+        Spacer(Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(TcastRadii.sm))
+                .background(ext.subtleSurface)
+                .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.sm))
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "远程关机",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ext.textPrimary
+                )
+                Text(
+                    text = if (device == null) "请先选择电视"
+                    else if (device.isOnline) "立即关闭 ${device.displayName}（关机后不可远程开机）"
+                    else "设备离线，官方协议不支持远程开机",
+                    fontSize = 11.sp,
+                    color = ext.textSecondary
+                )
+            }
+            Button(
+                onClick = onRequestPowerOff,
+                enabled = device != null && device.isOnline && !isOperating,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = ext.semanticRed),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("关机", fontSize = 13.sp, maxLines = 1, softWrap = false)
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Text(
+            text = "远程推送链接播放（actionType=004）",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = ext.textPrimary
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = videoUrl,
+                onValueChange = { videoUrl = it },
+                placeholder = { Text("输入 http(s):// 视频或点播链接", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                singleLine = true,
+                shape = RoundedCornerShape(TcastRadii.sm),
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { onRemotePlayUrl(videoUrl) },
+                enabled = device != null && device.isOnline && videoUrl.isNotBlank() && !isOperating,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("推送", fontSize = 13.sp, maxLines = 1, softWrap = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BindAndInviteCard(
+    isOperating: Boolean,
+    onBindTvDevice: (String) -> Unit,
+    onAcceptInvite: (String) -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    var qrOrDeviceId by remember { mutableStateOf("") }
+    var inviteCodeInput by remember { mutableStateOf("") }
+
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        CloudSectionHeader(
+            icon = Icons.Rounded.QrCode2,
+            tint = ext.primaryBlue,
+            title = "绑定电视与加入家庭",
+            subtitle = "支持粘贴电视远程二维码链接或输入家庭邀请码"
+        )
+        Spacer(Modifier.height(14.dp))
+
+        Text(
+            text = "绑定新电视（远程二维码 URL 或 deviceId）",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = ext.textPrimary
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "在电视端打开远程绑定二维码（含 qrtype=1 与 deviceId），扫码得到链接后粘贴至此，或直接填入 deviceId。",
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            color = ext.textSecondary
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = qrOrDeviceId,
+                onValueChange = { qrOrDeviceId = it },
+                placeholder = { Text("粘贴二维码 URL 或 deviceId", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                singleLine = true,
+                shape = RoundedCornerShape(TcastRadii.sm),
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { onBindTvDevice(qrOrDeviceId) },
+                enabled = qrOrDeviceId.isNotBlank() && !isOperating,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Icon(Icons.Rounded.AddLink, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("绑定", fontSize = 13.sp, maxLines = 1, softWrap = false)
+            }
+        }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 14.dp), color = ext.cardBorder)
+
+        Text(
+            text = "通过邀请码加入他人家庭",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = ext.textPrimary
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = inviteCodeInput,
+                onValueChange = { inviteCodeInput = it },
+                placeholder = { Text("输入家庭邀请码") },
+                singleLine = true,
+                shape = RoundedCornerShape(TcastRadii.sm),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = { onAcceptInvite(inviteCodeInput) },
+                enabled = inviteCodeInput.isNotBlank() && !isOperating,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, ext.accentCyan),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Text("加入", fontSize = 13.sp, color = ext.accentCyan, maxLines = 1, softWrap = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FamilyManagementCard(
+    cloudState: CloudRemoteUiState,
+    onRefreshFamily: () -> Unit,
+    onUpdateFamilyName: (String) -> Unit,
+    onCreateInvite: () -> Unit,
+    onRequestRemoveDevice: (CloudTvDevice) -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    val family = cloudState.familyInfo
+    var familyNameInput by remember { mutableStateOf(family?.name.orEmpty()) }
+    LaunchedEffect(family?.name) {
+        familyNameInput = family?.name.orEmpty()
+    }
+
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CloudSectionHeader(
+                icon = Icons.Rounded.Group,
+                tint = ext.accentPurple,
+                title = "家庭信息与设备管理",
+                subtitle = family?.familyId?.takeIf { it.isNotBlank() }?.let { "家庭 ID: $it" } ?: "暂无家庭信息",
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onRefreshFamily, enabled = !cloudState.isLoadingFamily) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "刷新家庭", tint = ext.primaryBlue)
+            }
+        }
+
+        if (family == null || family.familyId.isBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "当前账号下尚无家庭记录，绑定第一台远程电视后将自动创建家庭。",
+                fontSize = 12.sp,
+                color = ext.textSecondary
+            )
+            return@SoftCard
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = familyNameInput,
+                onValueChange = { familyNameInput = it },
+                label = { Text("家庭名称") },
+                singleLine = true,
+                shape = RoundedCornerShape(TcastRadii.sm),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = { onUpdateFamilyName(familyNameInput) },
+                enabled = familyNameInput.isNotBlank() && !cloudState.isOperating,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, ext.cardBorder),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Text("改名", fontSize = 13.sp, maxLines = 1, softWrap = false)
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "分享给家人共同远控",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = ext.textPrimary
+            )
+            OutlinedButton(
+                onClick = onCreateInvite,
+                enabled = !cloudState.isOperating,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, ext.primaryBlue),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Rounded.Share, null, tint = ext.primaryBlue, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("生成邀请码", fontSize = 12.sp, color = ext.primaryBlue, maxLines = 1, softWrap = false)
+            }
+        }
+
+        val invite = cloudState.inviteCode
+        if (invite != null) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(TcastRadii.sm))
+                    .background(ext.primaryBlue.copy(alpha = ext.accentBadgeAlpha))
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("当前家庭邀请码", fontSize = 11.sp, color = ext.textSecondary)
+                    Text(
+                        text = invite.code,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = ext.primaryBlue
+                    )
+                }
+                if (invite.expiredIn.isNotBlank()) {
+                    StatusPill(label = "有效 ${invite.expiredIn}", tint = ext.primaryBlue, leadingDot = false)
+                }
+            }
+        }
+
+        if (family.devices.isNotEmpty()) {
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = ext.cardBorder)
+            Text(
+                text = "已绑定电视 (${family.devices.size})",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = ext.textPrimary
+            )
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                family.devices.forEach { dev ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(TcastRadii.sm))
+                            .background(ext.subtleSurface)
+                            .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.sm))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = dev.displayName,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = dev.deviceId,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = ext.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = { onRequestRemoveDevice(dev) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "解绑电视",
+                                tint = ext.semanticRed,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (family.members.isNotEmpty()) {
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = ext.cardBorder)
+            Text(
+                text = "家庭成员 (${family.members.size})",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = ext.textPrimary
+            )
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                family.members.forEach { member ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(TcastRadii.xs))
+                            .background(ext.subtleSurface)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = member.name.ifBlank { "成员 ${member.accountId.ifBlank { member.huanId }}" },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "ID: ${member.accountId.ifBlank { member.huanId }}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = ext.textSecondary
+                            )
+                        }
+                        StatusPill(
+                            label = member.roleLabel,
+                            tint = if (member.role.equals("owner", ignoreCase = true)) ext.primaryBlue else ext.accentCyan,
+                            leadingDot = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudSectionHeader(
+    icon: ImageVector,
+    tint: Color,
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier
+) {
+    val ext = TcastThemeTokens.colors
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        AccentIconBadge(icon = icon, tint = tint)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = ext.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                color = ext.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

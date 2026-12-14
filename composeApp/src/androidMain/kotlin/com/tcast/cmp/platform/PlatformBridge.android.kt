@@ -2,13 +2,21 @@ package com.tcast.cmp.platform
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.tcast.cmp.protocol.AppSettings
+import com.tcast.cmp.protocol.CloudFamilyInfo
+import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
+import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
+import java.util.UUID
 
 object AndroidPlatformHooks {
     var appContext: Context? = null
@@ -18,6 +26,7 @@ object AndroidPlatformHooks {
 actual object PlatformBridge {
     private const val PREFS_NAME = "tcast_deck_prefs"
     private const val SETTINGS_PREFS_NAME = "tcast_deck_settings"
+    private const val CLOUD_PREFS_NAME = "tcast_deck_cloud_account"
     private const val KEY_IP = "remembered_ip"
     private const val KEY_NAME = "remembered_name"
     private const val KEY_MAC = "remembered_mac"
@@ -27,6 +36,14 @@ actual object PlatformBridge {
     private const val KEY_AUTO_SCAN = "auto_scan_on_launch"
     private const val KEY_AUTO_RECONNECT = "auto_reconnect_remembered"
     private const val KEY_CUSTOM_DEVICE_NAME = "custom_device_name"
+    private const val KEY_CLIENT_DEVICE_ID = "client_device_id"
+    private const val KEY_CLOUD_ACCOUNT_ID = "cloud_account_id"
+    private const val KEY_CLOUD_TOKEN = "cloud_token"
+    private const val KEY_CLOUD_REFRESH_TOKEN = "cloud_refresh_token"
+    private const val KEY_CLOUD_PHONE = "cloud_phone"
+    private const val KEY_CLOUD_NICKNAME = "cloud_nickname"
+    private const val KEY_CLOUD_AVATAR = "cloud_avatar"
+    private const val KEY_CLOUD_LOGIN_TIME = "cloud_login_time"
 
     actual val isDesktop: Boolean = false
 
@@ -153,4 +170,140 @@ actual object PlatformBridge {
         currentVersion = currentVersion,
         isAndroid = true
     )
+
+    actual fun getClientDeviceId(): String {
+        val ctx = AndroidPlatformHooks.appContext
+        if (ctx != null) {
+            val androidId = runCatching {
+                Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID)
+            }.getOrNull().orEmpty().trim()
+            if (androidId.isNotEmpty() && androidId != "9774d56d682e549c") {
+                return androidId
+            }
+            val prefs = ctx.getSharedPreferences(CLOUD_PREFS_NAME, Context.MODE_PRIVATE)
+            val saved = prefs.getString(KEY_CLIENT_DEVICE_ID, null).orEmpty().trim()
+            if (saved.isNotEmpty()) return saved
+            val generated = UUID.randomUUID().toString().replace("-", "")
+            prefs.edit().putString(KEY_CLIENT_DEVICE_ID, generated).apply()
+            return generated
+        }
+        return UUID.randomUUID().toString().replace("-", "")
+    }
+
+    actual fun loadCloudSession(): TclAccountSession? {
+        val ctx = AndroidPlatformHooks.appContext ?: return null
+        val prefs = ctx.getSharedPreferences(CLOUD_PREFS_NAME, Context.MODE_PRIVATE)
+        val accountId = prefs.getString(KEY_CLOUD_ACCOUNT_ID, null).orEmpty().trim()
+        val token = prefs.getString(KEY_CLOUD_TOKEN, null).orEmpty().trim()
+        if (accountId.isEmpty() || token.isEmpty()) return null
+        return TclAccountSession(
+            accountId = accountId,
+            token = token,
+            refreshToken = prefs.getString(KEY_CLOUD_REFRESH_TOKEN, "").orEmpty(),
+            phone = prefs.getString(KEY_CLOUD_PHONE, "").orEmpty(),
+            nickname = prefs.getString(KEY_CLOUD_NICKNAME, "").orEmpty(),
+            avatar = prefs.getString(KEY_CLOUD_AVATAR, "").orEmpty(),
+            loginTimeMs = prefs.getLong(KEY_CLOUD_LOGIN_TIME, 0L)
+        )
+    }
+
+    actual fun saveCloudSession(session: TclAccountSession) {
+        val ctx = AndroidPlatformHooks.appContext ?: return
+        ctx.getSharedPreferences(CLOUD_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CLOUD_ACCOUNT_ID, session.accountId)
+            .putString(KEY_CLOUD_TOKEN, session.token)
+            .putString(KEY_CLOUD_REFRESH_TOKEN, session.refreshToken)
+            .putString(KEY_CLOUD_PHONE, session.phone)
+            .putString(KEY_CLOUD_NICKNAME, session.nickname)
+            .putString(KEY_CLOUD_AVATAR, session.avatar)
+            .putLong(KEY_CLOUD_LOGIN_TIME, session.loginTimeMs)
+            .apply()
+    }
+
+    actual fun clearCloudSession() {
+        val ctx = AndroidPlatformHooks.appContext ?: return
+        ctx.getSharedPreferences(CLOUD_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_CLOUD_ACCOUNT_ID)
+            .remove(KEY_CLOUD_TOKEN)
+            .remove(KEY_CLOUD_REFRESH_TOKEN)
+            .remove(KEY_CLOUD_PHONE)
+            .remove(KEY_CLOUD_NICKNAME)
+            .remove(KEY_CLOUD_AVATAR)
+            .remove(KEY_CLOUD_LOGIN_TIME)
+            .apply()
+    }
+
+    actual fun decodeImageBitmap(bytes: ByteArray): ImageBitmap? {
+        return runCatching {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
+
+    private fun deviceModelName(): String = Build.MODEL.orEmpty().ifBlank { "Android" }
+
+    actual suspend fun cloudLoginWithPassword(phone: String, password: String): Result<TclAccountSession> =
+        TclCloudApiClient.loginWithPassword(phone, password, getClientDeviceId())
+
+    actual suspend fun cloudRefreshToken(session: TclAccountSession): Result<TclAccountSession> =
+        TclCloudApiClient.refreshToken(session, getClientDeviceId())
+
+    actual suspend fun cloudFetchUserInfo(session: TclAccountSession): Result<TclAccountSession> =
+        TclCloudApiClient.fetchUserInfo(session, getClientDeviceId())
+
+    actual suspend fun cloudLogout(session: TclAccountSession): Result<Unit> =
+        TclCloudApiClient.logout(session, getClientDeviceId())
+
+    actual suspend fun cloudReportEquipment(session: TclAccountSession): Result<Unit> =
+        TclCloudApiClient.reportEquipment(session, getClientDeviceId(), deviceModelName())
+
+    actual suspend fun cloudGetFamilyInfo(session: TclAccountSession, familyId: String?): Result<CloudFamilyInfo> =
+        TclCloudApiClient.getFamilyInfo(session, getClientDeviceId(), deviceModelName(), familyId)
+
+    actual suspend fun cloudBindTvDevice(
+        session: TclAccountSession,
+        familyId: String,
+        tvDeviceId: String
+    ): Result<CloudFamilyInfo> =
+        TclCloudApiClient.bindTvDevice(session, getClientDeviceId(), deviceModelName(), familyId, tvDeviceId)
+
+    actual suspend fun cloudRemoveTvDevice(
+        session: TclAccountSession,
+        familyId: String,
+        tvDeviceId: String
+    ): Result<Unit> =
+        TclCloudApiClient.removeTvDevice(session, getClientDeviceId(), deviceModelName(), familyId, tvDeviceId)
+
+    actual suspend fun cloudAcceptFamilyInvite(session: TclAccountSession, inviteCode: String): Result<Unit> =
+        TclCloudApiClient.acceptFamilyInvite(session, getClientDeviceId(), deviceModelName(), inviteCode)
+
+    actual suspend fun cloudCreateFamilyInvite(session: TclAccountSession, familyId: String): Result<CloudInviteCode> =
+        TclCloudApiClient.createFamilyInvite(session, getClientDeviceId(), deviceModelName(), familyId)
+
+    actual suspend fun cloudUpdateFamilyName(
+        session: TclAccountSession,
+        familyId: String,
+        newName: String
+    ): Result<CloudFamilyInfo> =
+        TclCloudApiClient.updateFamilyName(session, getClientDeviceId(), deviceModelName(), familyId, newName)
+
+    actual suspend fun cloudRemotePowerOff(session: TclAccountSession, tvDeviceId: String): Result<Unit> =
+        TclCloudApiClient.remotePowerOff(session, getClientDeviceId(), deviceModelName(), tvDeviceId)
+
+    actual suspend fun cloudTriggerRemoteSnapshot(session: TclAccountSession, tvDeviceId: String): Result<Unit> =
+        TclCloudApiClient.triggerRemoteSnapshot(session, getClientDeviceId(), deviceModelName(), tvDeviceId)
+
+    actual suspend fun cloudPollRemoteSnapshotUrl(session: TclAccountSession, tvDeviceId: String): Result<String?> =
+        TclCloudApiClient.pollRemoteSnapshotUrl(session, getClientDeviceId(), deviceModelName(), tvDeviceId)
+
+    actual suspend fun cloudDownloadBytes(url: String): Result<ByteArray> =
+        TclCloudApiClient.downloadBytes(url)
+
+    actual suspend fun cloudRemotePlayUrl(
+        session: TclAccountSession,
+        tvDeviceId: String,
+        videoUrl: String
+    ): Result<Unit> =
+        TclCloudApiClient.remotePlayUrl(session, getClientDeviceId(), deviceModelName(), tvDeviceId, videoUrl)
 }
