@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-14
+
+### Added
+- **点亮电视与双模唤醒（官方红外 IR + 局域网 WOL）**：
+  - Android 端完整接入官方 `ConsumerIrManager` 38kHz RCA 红外发射协议（含 `TRANSMIT_IR` 权限与 `consumerir required="false"` 声明），支持电源、方向、确认、主页、返回、菜单、音量、信号源、系统设置全部 13 个官方红外按键码；未连接 Wi-Fi 时自动进入「红外遥控模式」，可直接对准电视点亮开机与遥控；
+  - 全平台（Android + Desktop）新增局域网 Wake-on-LAN / WoWLAN 标准 102 字节魔术包唤醒（自动记忆 `159>>` 握手响应中的 `activeMac` / `mac`，向子网广播、`255.255.255.255` 端口 `9/7` 及目标单播 IP 发送双轮魔术包），唤醒后自动启动后台扫描以便电视开机即回连；
+  - 在「遥控器」未连接横幅与「设备中心」已记忆设备卡片中提供一键「点亮电视」入口，并在已连接态的电源确认弹窗中修正指令编号提示为 `149>>20`。
+
 ## [1.7.3] - 2026-12-14
 
 ### Changed
@@ -175,7 +183,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.3...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.0...develop
+[1.8.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.0...v1.7.1
