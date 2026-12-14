@@ -9,6 +9,8 @@ import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
 import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.LocalApkItem
+import com.tcast.cmp.protocol.QuickShortcut
+import com.tcast.cmp.protocol.RemoteKey
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
@@ -229,6 +231,18 @@ actual object PlatformBridge {
     actual fun performHaptic(kind: HapticKind) {
         // Desktop platforms do not expose standard tactile vibration motors
     }
+
+    actual val hasIrEmitter: Boolean = false
+
+    actual fun sendIrKey(key: RemoteKey): Boolean = false
+
+    actual fun sendIrShortcut(shortcut: QuickShortcut): Boolean = false
+
+    actual suspend fun sendWakeOnLan(
+        macAddress: String,
+        targetIp: String?,
+        broadcastIp: String?
+    ): Result<Unit> = JvmTcastCore.sendWakeOnLan(macAddress, targetIp, broadcastIp)
 
     actual fun openUrl(url: String): Boolean {
         val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false

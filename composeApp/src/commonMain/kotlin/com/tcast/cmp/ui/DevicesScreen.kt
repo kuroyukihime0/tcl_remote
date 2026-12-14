@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
@@ -82,6 +83,7 @@ fun DevicesScreen(
     onManualConnect: (ip: String, name: String) -> Unit,
     onRemoveManualDevice: (ip: String) -> Unit = {},
     onBindCurrentLanDevice: () -> Unit = {},
+    onWakeTv: (TcastDevice) -> Unit = {},
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
@@ -332,6 +334,7 @@ fun DevicesScreen(
         val remembered = state.rememberedDevice
         val connectedIp = (state.connectionState as? ConnectionState.Connected)?.device?.ip
         val isConnectingRemembered = (state.connectionState as? ConnectionState.Connecting)?.ip == remembered?.ip
+        val canWakeRemembered = remembered != null && (remembered.mac.isNotBlank() || state.hasIrEmitter)
         if (remembered != null && remembered.ip != connectedIp) {
             item(span = { GridItemSpan(columns) }) {
                 SoftCard(radius = TcastRadii.lg) {
@@ -363,6 +366,29 @@ fun DevicesScreen(
                         }
                         if (isWide) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (canWakeRemembered) {
+                                    OutlinedButton(
+                                        onClick = { onWakeTv(remembered) },
+                                        enabled = !state.isWakingTv,
+                                        shape = CircleShape,
+                                        border = BorderStroke(1.dp, ext.semanticAmber.copy(alpha = 0.55f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = ext.semanticAmber,
+                                            disabledContentColor = ext.textSecondary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = if (state.isWakingTv) "唤醒中..." else "点亮电视",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                                 OutlinedButton(
                                     onClick = { onConnect(remembered) },
                                     enabled = !isConnectingRemembered,
@@ -401,8 +427,32 @@ fun DevicesScreen(
                         Spacer(Modifier.height(12.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            if (canWakeRemembered) {
+                                OutlinedButton(
+                                    onClick = { onWakeTv(remembered) },
+                                    enabled = !state.isWakingTv,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.semanticAmber.copy(alpha = 0.55f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = ext.semanticAmber,
+                                        disabledContentColor = ext.textSecondary
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = if (state.isWakingTv) "唤醒中" else "点亮",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                             OutlinedButton(
                                 onClick = { onConnect(remembered) },
                                 enabled = !isConnectingRemembered,
@@ -415,22 +465,26 @@ fun DevicesScreen(
                                     contentColor = ext.primaryBlue,
                                     disabledContentColor = ext.textSecondary
                                 ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(
                                     text = if (isConnectingRemembered) "连接中..." else "立即连接",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                             OutlinedButton(
                                 onClick = onForgetRemembered,
                                 shape = CircleShape,
-                                border = BorderStroke(1.dp, ext.cardBorder)
+                                border = BorderStroke(1.dp, ext.cardBorder),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                             ) {
-                                Icon(Icons.Rounded.Close, null, tint = ext.textSecondary, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("忘记", color = ext.textSecondary, fontSize = 13.sp)
+                                Icon(Icons.Rounded.Close, null, tint = ext.textSecondary, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("忘记", color = ext.textSecondary, fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                         }
                     }

@@ -647,6 +647,87 @@ object JvmTcastCore {
         }
     }
 
+    /**
+     * Sends standard 102-byte Wake-on-LAN / WoWLAN Magic Packets (6x 0xFF + 16x MAC)
+     * across subnet broadcast, limited broadcast (255.255.255.255), and optional target unicast IP.
+     */
+    suspend fun sendWakeOnLan(
+        macAddress: String,
+        targetIp: String?,
+        broadcastIp: String?
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runSuspendCatching {
+            val macBytes = parseMacBytes(macAddress)
+                ?: error("无效的电视 MAC 地址：$macAddress")
+            val packet = ByteArray(6 + 16 * 6)
+            for (i in 0 until 6) packet[i] = 0xFF.toByte()
+            for (rep in 0 until 16) {
+                macBytes.copyInto(packet, destinationOffset = 6 + rep * 6)
+            }
+
+            val targets = linkedSetOf<Pair<String, Int>>()
+            val cleanBroadcast = broadcastIp?.trim().orEmpty()
+            if (isValidIpv4Address(cleanBroadcast)) {
+                targets.add(cleanBroadcast to 9)
+                targets.add(cleanBroadcast to 7)
+            }
+            targets.add("255.255.255.255" to 9)
+            targets.add("255.255.255.255" to 7)
+            val cleanTargetIp = targetIp?.trim().orEmpty()
+            if (isValidIpv4Address(cleanTargetIp)) {
+                targets.add(cleanTargetIp to 9)
+            }
+
+            var sentCount = 0
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                repeat(2) { round ->
+                    if (!currentCoroutineContext().isActive) {
+                        throw CancellationException("已取消网络唤醒")
+                    }
+                    for ((host, port) in targets) {
+                        val ok = runCatching {
+                            val addr = InetAddress.getByName(host)
+                            socket.send(DatagramPacket(packet, packet.size, addr, port))
+                            true
+                        }.getOrDefault(false)
+                        if (ok) sentCount++
+                    }
+                    if (round == 0) {
+                        kotlinx.coroutines.delay(120L)
+                    }
+                }
+            }
+            if (sentCount == 0) {
+                error("无法向局域网发送唤醒魔术包，请检查 Wi-Fi 连接")
+            }
+            Unit
+        }
+    }
+
+    private fun parseMacBytes(raw: String): ByteArray? {
+        val hex = raw.trim().replace(":", "").replace("-", "").replace(".", "")
+        if (hex.length != 12 || !hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
+            return null
+        }
+        val bytes = ByteArray(6) { idx ->
+            hex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+        }
+        if (bytes.all { it == 0.toByte() } || bytes.all { it == 0xFF.toByte() }) {
+            return null
+        }
+        return bytes
+    }
+
+    private fun isValidIpv4Address(ip: String): Boolean {
+        val parts = ip.split(".")
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                (part.toIntOrNull()?.let { it in 0..255 } == true)
+        }
+    }
+
     private fun openHttpsWithRedirects(
         initialUrl: String,
         currentVersion: String,

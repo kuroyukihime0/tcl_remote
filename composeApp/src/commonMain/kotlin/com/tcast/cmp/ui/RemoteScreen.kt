@@ -51,6 +51,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -100,6 +102,7 @@ import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.QuickShortcut
 import com.tcast.cmp.protocol.RemoteKey
 import com.tcast.cmp.protocol.TcastUiState
+import com.tcast.cmp.theme.AccentIconBadge
 import com.tcast.cmp.theme.DsmgrSegmentedControl
 import com.tcast.cmp.theme.SoftCard
 import com.tcast.cmp.theme.StatusPill
@@ -120,6 +123,7 @@ fun RemoteScreen(
     onSendKey: (RemoteKey) -> Unit,
     onSendShortcut: (QuickShortcut) -> Unit,
     onSendText: (String) -> Boolean,
+    onWakeTv: () -> Unit,
     onOpenDeviceCenter: () -> Unit,
     onTouchpadModeChanged: (Boolean) -> Unit = {},
     bottomPadding: Dp
@@ -129,6 +133,10 @@ fun RemoteScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     var showPowerConfirm by remember { mutableStateOf(false) }
     val isConnected = state.connectionState is ConnectionState.Connected
+    val isIrMode = !isConnected && state.hasIrEmitter
+    val remembered = state.rememberedDevice
+    val hasWolTarget = remembered != null && remembered.mac.isNotBlank()
+    val canWake = state.hasIrEmitter || hasWolTarget
     val hapticEnabled = state.settings.hapticFeedbackEnabled
 
     val triggerKey: (RemoteKey) -> Unit = { key ->
@@ -168,24 +176,123 @@ fun RemoteScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         if (!isConnected) {
-            SoftCard(
-                radius = TcastRadii.md,
-                onClick = onOpenDeviceCenter
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "未连接电视，点击进入设备中心连接",
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        color = ext.textSecondary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    StatusPill("去连接", ext.primaryBlue)
+            if (canWake) {
+                SoftCard(radius = TcastRadii.md) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AccentIconBadge(
+                            icon = Icons.Rounded.PowerSettingsNew,
+                            tint = if (isIrMode) ext.semanticAmber else ext.primaryBlue,
+                            size = 38.dp,
+                            iconSize = 20.dp
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    isIrMode && hasWolTarget -> "红外遥控就绪 · 支持双模唤醒"
+                                    isIrMode -> "红外遥控模式已就绪"
+                                    else -> "电视未连接 · 支持网络唤醒"
+                                },
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when {
+                                    isIrMode && hasWolTarget ->
+                                        "未连 Wi-Fi 时自动使用 38kHz 红外遥控；点击「点亮电视」将同时发红外与 WOL 唤醒「${remembered?.name}」"
+                                    isIrMode ->
+                                        "本机内置红外发射器，对准电视即可直接遥控或点亮开机"
+                                    else ->
+                                        "已记忆「${remembered?.name}」(${remembered?.mac})，可发送 WOL 魔术包尝试唤醒"
+                                },
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = ext.textSecondary
+                            )
+                        }
+                        if (isIrMode) {
+                            StatusPill("红外模式", ext.semanticAmber)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Strong)
+                                onWakeTv()
+                            },
+                            enabled = !state.isWakingTv,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ext.buttonPrimary,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (state.isWakingTv) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = LocalContentColor.current
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("正在唤醒...", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                            } else {
+                                Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("点亮电视", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onOpenDeviceCenter,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, ext.cardBorder),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Text("设备中心", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                        }
+                    }
                 }
+            } else {
+                SoftCard(
+                    radius = TcastRadii.md,
+                    onClick = onOpenDeviceCenter
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "未连接电视，点击进入设备中心连接（连接一次后即可支持 WOL 唤醒）",
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            color = ext.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatusPill("去连接", ext.primaryBlue)
+                    }
+                }
+            }
+        }
+
+        val handlePowerRequest: () -> Unit = {
+            if (isConnected) {
+                if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Click)
+                showPowerConfirm = true
+            } else {
+                if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Strong)
+                onWakeTv()
             }
         }
 
@@ -197,13 +304,11 @@ fun RemoteScreen(
             ) {
                 RemoteCoreCard(
                     modeIndex = modeIndex,
-                    isConnected = isConnected,
+                    isConnected = isConnected || isIrMode,
+                    isIrMode = isIrMode,
                     onModeChange = { modeIndex = it },
                     onSendKey = triggerKey,
-                    onRequestPower = {
-                        if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Click)
-                        showPowerConfirm = true
-                    },
+                    onRequestPower = handlePowerRequest,
                     modifier = Modifier.weight(1.1f)
                 )
                 Column(
@@ -221,13 +326,11 @@ fun RemoteScreen(
         } else {
             RemoteCoreCard(
                 modeIndex = modeIndex,
-                isConnected = isConnected,
+                isConnected = isConnected || isIrMode,
+                isIrMode = isIrMode,
                 onModeChange = { modeIndex = it },
                 onSendKey = triggerKey,
-                onRequestPower = {
-                    if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Click)
-                    showPowerConfirm = true
-                },
+                onRequestPower = handlePowerRequest,
                 modifier = Modifier.fillMaxWidth()
             )
             TextInputCard(
@@ -244,7 +347,7 @@ fun RemoteScreen(
         AlertDialog(
             onDismissRequest = { showPowerConfirm = false },
             title = { Text("确认发送电源键？", fontWeight = FontWeight.Bold) },
-            text = { Text("将向「$deviceName」发送电源/待机指令（149>>11）。") },
+            text = { Text("将向「$deviceName」发送电源/待机指令（149>>20）。") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -272,6 +375,7 @@ fun RemoteScreen(
 private fun RemoteCoreCard(
     modeIndex: Int,
     isConnected: Boolean,
+    isIrMode: Boolean,
     onModeChange: (Int) -> Unit,
     onSendKey: (RemoteKey) -> Unit,
     onRequestPower: () -> Unit,
@@ -292,8 +396,8 @@ private fun RemoteCoreCard(
             )
             PillActionIcon(
                 icon = Icons.Rounded.PowerSettingsNew,
-                label = "电源",
-                tint = ext.semanticRed,
+                label = if (isIrMode) "红外电源" else "电源",
+                tint = if (isIrMode) ext.semanticAmber else ext.semanticRed,
                 onClick = onRequestPower
             )
         }
