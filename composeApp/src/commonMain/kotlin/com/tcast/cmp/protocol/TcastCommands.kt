@@ -94,7 +94,11 @@ object TcastCommands {
     }
 
     sealed interface ParsedResponse {
-        data class Handshake(val cryptoMode: CryptoMode, val raw: String) : ParsedResponse
+        data class Handshake(
+            val cryptoMode: CryptoMode,
+            val raw: String,
+            val info: TvHandshakeInfo = TvHandshakeInfo(raw = raw)
+        ) : ParsedResponse
         data class AppList(val apps: List<TvAppInfo>) : ParsedResponse
         data class AppProgress(
             val pkgName: String,
@@ -120,9 +124,22 @@ object TcastCommands {
         val cmdNo = parts.firstOrNull()?.toIntOrNull() ?: -1
 
         if (TcastFraming.isHandshakeResponse(trimmed)) {
+            val args = parts.drop(1)
+            val info = TvHandshakeInfo(
+                clientType = args.getOrNull(0)?.trim().orEmpty(),
+                appVersion = args.getOrNull(1)?.trim().orEmpty(),
+                softwareVersion = args.getOrNull(2)?.trim().orEmpty(),
+                dnum = args.getOrNull(3)?.trim().orEmpty(),
+                mac = args.getOrNull(4)?.trim().orEmpty(),
+                tvType = args.getOrNull(7)?.trim().orEmpty(),
+                snCode = args.getOrNull(11)?.trim().orEmpty(),
+                tvDeviceId = args.getOrNull(16)?.trim().orEmpty(),
+                raw = trimmed
+            )
             return ParsedResponse.Handshake(
                 cryptoMode = TcastFraming.parseHandshakeCryptoMode(trimmed),
-                raw = trimmed
+                raw = trimmed,
+                info = info
             )
         }
 

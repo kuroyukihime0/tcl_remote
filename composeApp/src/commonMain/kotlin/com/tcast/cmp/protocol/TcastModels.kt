@@ -14,13 +14,29 @@ data class TcastDevice(
     val isManual: Boolean = false
 )
 
+data class TvHandshakeInfo(
+    val clientType: String = "",
+    val appVersion: String = "",
+    val softwareVersion: String = "",
+    val dnum: String = "",
+    val mac: String = "",
+    val tvType: String = "",
+    val snCode: String = "",
+    val tvDeviceId: String = "",
+    val raw: String = ""
+) {
+    val hasCloudDeviceId: Boolean
+        get() = tvDeviceId.isNotBlank()
+}
+
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
     data class Connecting(val ip: String, val name: String) : ConnectionState
     data class Connected(
         val device: TcastDevice,
         val cryptoMode: CryptoMode,
-        val handshakeInfo: String = ""
+        val handshakeInfo: String = "",
+        val handshake: TvHandshakeInfo = TvHandshakeInfo()
     ) : ConnectionState
     data class Error(val message: String, val ip: String? = null) : ConnectionState
 }

@@ -551,25 +551,39 @@ class TcastController {
                         negotiatedCryptoMode = handshake.cryptoMode
                         session.setCryptoMode(handshake.cryptoMode)
                         autoReconnectFailures = 0
-                        PlatformBridge.saveRememberedDevice(device)
+                        val effectiveDevice = if (device.mac.isBlank() && handshake.info.mac.isNotBlank()) {
+                            device.copy(mac = handshake.info.mac)
+                        } else {
+                            device
+                        }
+                        PlatformBridge.saveRememberedDevice(effectiveDevice)
                         _uiState.update {
                             it.copy(
-                                rememberedDevice = device,
+                                rememberedDevice = effectiveDevice,
                                 connectionState = ConnectionState.Connected(
-                                    device = device,
+                                    device = effectiveDevice,
                                     cryptoMode = negotiatedCryptoMode,
-                                    handshakeInfo = handshake.raw
+                                    handshakeInfo = handshake.raw,
+                                    handshake = handshake.info
                                 )
                             )
                         }
                         emitToast(
-                            if (isAuto) "已自动回连 ${device.name}"
-                            else "已连接 ${device.name}（${negotiatedCryptoMode.label}）"
+                            if (isAuto) "已自动回连 ${effectiveDevice.name}"
+                            else "已连接 ${effectiveDevice.name}（${negotiatedCryptoMode.label}）"
                         )
                         appendLog(
                             LogDirection.SYS,
                             "159 握手成功，已记忆设备",
-                            "${device.name} (${device.ip}) · 加密模式=${negotiatedCryptoMode.label}"
+                            buildString {
+                                append("${effectiveDevice.name} (${effectiveDevice.ip}) · 加密模式=${negotiatedCryptoMode.label}")
+                                if (handshake.info.tvDeviceId.isNotBlank()) {
+                                    append(" · tvDeviceId=${handshake.info.tvDeviceId}")
+                                }
+                                if (handshake.info.clientType.isNotBlank()) {
+                                    append(" · 机型=${handshake.info.clientType}")
+                                }
+                            }
                         )
 
                         val phoneName = effectiveDeviceName()
@@ -2115,6 +2129,32 @@ class TcastController {
                 }
             }
         }
+    }
+
+    fun cloudBindCurrentLanDevice() {
+        val state = _uiState.value
+        if (!state.cloud.isLoggedIn) {
+            emitToast("请先在「远程控制」登录 TCL 账号")
+            return
+        }
+        val connected = state.connectionState as? ConnectionState.Connected
+        if (connected == null) {
+            emitToast("当前未连接局域网电视设备")
+            return
+        }
+        val tvDeviceId = connected.handshake.tvDeviceId.trim()
+        if (tvDeviceId.isEmpty()) {
+            emitToast("当前电视握手响应未返回云端 deviceId，请使用电视端二维码绑定")
+            return
+        }
+        val alreadyBound = state.cloud.familyInfo?.devices.orEmpty()
+            .any { it.deviceId.equals(tvDeviceId, ignoreCase = true) }
+        if (alreadyBound) {
+            cloudSelectDevice(tvDeviceId)
+            emitToast("「${connected.device.name}」已绑定在当前 TCL 账号家庭中")
+            return
+        }
+        cloudBindTvDevice(tvDeviceId)
     }
 
     fun cloudBindTvDevice(qrOrDeviceId: String) {

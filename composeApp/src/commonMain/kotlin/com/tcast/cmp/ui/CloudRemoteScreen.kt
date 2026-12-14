@@ -96,6 +96,7 @@ import com.tcast.cmp.platform.PlatformBridge
 import com.tcast.cmp.protocol.CloudRemoteUiState
 import com.tcast.cmp.protocol.CloudSnapshotState
 import com.tcast.cmp.protocol.CloudTvDevice
+import com.tcast.cmp.protocol.ConnectionState
 import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.isValidChinaPhone
@@ -118,6 +119,7 @@ private sealed interface CloudImageDecodeState {
 @Composable
 fun CloudRemoteScreen(
     cloudState: CloudRemoteUiState,
+    connectedLanDevice: ConnectionState.Connected?,
     hapticFeedbackEnabled: Boolean,
     isWide: Boolean,
     onSendSmsCode: (phone: String) -> Unit,
@@ -133,6 +135,7 @@ fun CloudRemoteScreen(
     onCaptureSnapshot: () -> Unit,
     onRemotePowerOff: () -> Unit,
     onRemotePlayUrl: (String) -> Unit,
+    onBindCurrentLanDevice: () -> Unit,
     onBindTvDevice: (String) -> Unit,
     onRemoveTvDevice: (String) -> Unit,
     onAcceptInvite: (String) -> Unit,
@@ -156,6 +159,7 @@ fun CloudRemoteScreen(
     } else {
         CloudLoggedInView(
             cloudState = cloudState,
+            connectedLanDevice = connectedLanDevice,
             hapticFeedbackEnabled = hapticFeedbackEnabled,
             isWide = isWide,
             onRefreshSession = onRefreshSession,
@@ -165,6 +169,7 @@ fun CloudRemoteScreen(
             onCaptureSnapshot = onCaptureSnapshot,
             onRemotePowerOff = onRemotePowerOff,
             onRemotePlayUrl = onRemotePlayUrl,
+            onBindCurrentLanDevice = onBindCurrentLanDevice,
             onBindTvDevice = onBindTvDevice,
             onRemoveTvDevice = onRemoveTvDevice,
             onAcceptInvite = onAcceptInvite,
@@ -698,6 +703,7 @@ private fun CloudCapabilityInfoCard() {
 @Composable
 private fun CloudLoggedInView(
     cloudState: CloudRemoteUiState,
+    connectedLanDevice: ConnectionState.Connected?,
     hapticFeedbackEnabled: Boolean,
     isWide: Boolean,
     onRefreshSession: () -> Unit,
@@ -707,6 +713,7 @@ private fun CloudLoggedInView(
     onCaptureSnapshot: () -> Unit,
     onRemotePowerOff: () -> Unit,
     onRemotePlayUrl: (String) -> Unit,
+    onBindCurrentLanDevice: () -> Unit,
     onBindTvDevice: (String) -> Unit,
     onRemoveTvDevice: (String) -> Unit,
     onAcceptInvite: (String) -> Unit,
@@ -787,8 +794,10 @@ private fun CloudLoggedInView(
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                                 BoundDeviceSelectorCard(
                                     cloudState = cloudState,
+                                    connectedLanDevice = connectedLanDevice,
                                     onRefreshFamily = onRefreshFamily,
                                     onSelectDevice = onSelectDevice,
+                                    onBindCurrentLanDevice = onBindCurrentLanDevice,
                                     onGoToBindTab = { selectedSubTab = 1 }
                                 )
                                 CloudActionsCard(
@@ -823,8 +832,10 @@ private fun CloudLoggedInView(
                     item {
                         BoundDeviceSelectorCard(
                             cloudState = cloudState,
+                            connectedLanDevice = connectedLanDevice,
                             onRefreshFamily = onRefreshFamily,
                             onSelectDevice = onSelectDevice,
+                            onBindCurrentLanDevice = onBindCurrentLanDevice,
                             onGoToBindTab = { selectedSubTab = 1 }
                         )
                     }
@@ -860,10 +871,13 @@ private fun CloudLoggedInView(
                 item {
                     BindAndInviteCard(
                         isOperating = cloudState.isOperating,
+                        connectedLanDevice = connectedLanDevice,
+                        boundDevices = cloudState.familyInfo?.devices.orEmpty(),
                         qrOrDeviceId = qrOrDeviceId,
                         onQrOrDeviceIdChange = { qrOrDeviceId = it },
                         inviteCodeInput = inviteCodeInput,
                         onInviteCodeInputChange = { inviteCodeInput = it },
+                        onBindCurrentLanDevice = onBindCurrentLanDevice,
                         onBindTvDevice = onBindTvDevice,
                         onAcceptInvite = onAcceptInvite
                     )
@@ -1048,8 +1062,10 @@ private fun AccountBannerCard(
 @Composable
 private fun BoundDeviceSelectorCard(
     cloudState: CloudRemoteUiState,
+    connectedLanDevice: ConnectionState.Connected?,
     onRefreshFamily: () -> Unit,
     onSelectDevice: (String) -> Unit,
+    onBindCurrentLanDevice: () -> Unit,
     onGoToBindTab: () -> Unit
 ) {
     val ext = TcastThemeTokens.colors
@@ -1115,16 +1131,50 @@ private fun BoundDeviceSelectorCard(
                     color = ext.textPrimary
                 )
                 Text(
-                    text = "可切换到「家庭与绑定」输入电视远程二维码或家庭邀请码完成绑定。",
+                    text = if (connectedLanDevice?.handshake?.hasCloudDeviceId == true) {
+                        "检测到局域网已连接「${connectedLanDevice.device.name}」，可直接一键绑定到当前 TCL 账号，无需扫码。"
+                    } else {
+                        "可切换到「家庭与绑定」输入电视远程二维码或家庭邀请码完成绑定。"
+                    },
                     fontSize = 12.sp,
+                    lineHeight = 17.sp,
                     color = ext.textSecondary
                 )
-                OutlinedButton(
-                    onClick = onGoToBindTab,
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, ext.primaryBlue)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("前往绑定电视", fontSize = 12.sp, color = ext.primaryBlue)
+                    if (connectedLanDevice?.handshake?.hasCloudDeviceId == true) {
+                        Button(
+                            onClick = onBindCurrentLanDevice,
+                            enabled = !cloudState.isOperating,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ext.buttonPrimary,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.AddLink, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("一键绑定当前电视", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onGoToBindTab,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, ext.primaryBlue),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = if (connectedLanDevice?.handshake?.hasCloudDeviceId == true) "其他绑定方式" else "前往绑定电视",
+                            fontSize = 12.sp,
+                            color = ext.primaryBlue,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         } else {
@@ -1519,10 +1569,13 @@ private fun CloudActionsCard(
 @Composable
 private fun BindAndInviteCard(
     isOperating: Boolean,
+    connectedLanDevice: ConnectionState.Connected?,
+    boundDevices: List<CloudTvDevice>,
     qrOrDeviceId: String,
     onQrOrDeviceIdChange: (String) -> Unit,
     inviteCodeInput: String,
     onInviteCodeInputChange: (String) -> Unit,
+    onBindCurrentLanDevice: () -> Unit,
     onBindTvDevice: (String) -> Unit,
     onAcceptInvite: (String) -> Unit
 ) {
@@ -1535,9 +1588,92 @@ private fun BindAndInviteCard(
             icon = Icons.Rounded.QrCode2,
             tint = ext.primaryBlue,
             title = "绑定电视与加入家庭",
-            subtitle = "支持粘贴电视远程二维码链接或输入家庭邀请码"
+            subtitle = "支持一键绑定局域网已连电视、远程二维码或家庭邀请码"
         )
         Spacer(Modifier.height(14.dp))
+
+        if (connectedLanDevice != null) {
+            val lanTvId = connectedLanDevice.handshake.tvDeviceId.trim()
+            val alreadyBound = lanTvId.isNotEmpty() &&
+                boundDevices.any { it.deviceId.equals(lanTvId, ignoreCase = true) }
+            val boxTint = when {
+                alreadyBound -> ext.semanticGreen
+                lanTvId.isNotEmpty() -> ext.primaryBlue
+                else -> ext.textSecondary
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(TcastRadii.sm))
+                    .background(boxTint.copy(alpha = ext.accentBadgeAlpha))
+                    .border(1.dp, boxTint.copy(alpha = 0.35f), RoundedCornerShape(TcastRadii.sm))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tv,
+                        contentDescription = null,
+                        tint = boxTint,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "局域网已连电视：${connectedLanDevice.device.name}",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ext.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (lanTvId.isNotEmpty()) {
+                                "${connectedLanDevice.device.ip} · ID: $lanTvId"
+                            } else {
+                                "${connectedLanDevice.device.ip} · 握手响应未返回云端 deviceId"
+                            },
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = ext.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (alreadyBound) {
+                        StatusPill(label = "已绑定", tint = ext.semanticGreen)
+                    }
+                }
+                if (lanTvId.isNotEmpty() && !alreadyBound) {
+                    Button(
+                        onClick = onBindCurrentLanDevice,
+                        enabled = !isOperating,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.buttonPrimary,
+                            contentColor = Color.White
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.AddLink, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("一键绑定到当前 TCL 账号", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                    }
+                } else if (lanTvId.isEmpty()) {
+                    Text(
+                        text = "该电视固件未在 159 握手中下发 deviceId，请使用下方电视端远程二维码或手动输入绑定。",
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = ext.textSecondary
+                    )
+                }
+            }
+            HorizontalDivider(modifier = Modifier.padding(vertical = 14.dp), color = ext.cardBorder)
+        }
 
         Text(
             text = "绑定新电视（远程二维码 URL 或 deviceId）",
