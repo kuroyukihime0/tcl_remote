@@ -1,6 +1,8 @@
 package com.tcast.cmp.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -19,11 +21,14 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.BookmarkAdded
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -49,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -80,6 +86,7 @@ fun DevicesScreen(
     val ext = TcastThemeTokens.colors
     var manualIp by rememberSaveable { mutableStateOf("") }
     var manualName by rememberSaveable { mutableStateOf("") }
+    var manualExpanded by rememberSaveable { mutableStateOf(false) }
     val columns = if (isWide) 2 else 1
 
     LazyVerticalGrid(
@@ -167,7 +174,7 @@ fun DevicesScreen(
                         onClick = if (state.isScanning) onStopScan else onStartScan,
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (state.isScanning) ext.semanticAmber else ext.primaryBlue,
+                            containerColor = if (state.isScanning) ext.buttonAmber else ext.buttonPrimary,
                             contentColor = Color.White
                         ),
                         modifier = Modifier.weight(1f)
@@ -199,13 +206,21 @@ fun DevicesScreen(
             }
         }
 
-        // Manual IP Direct Connect Card
+        // Manual IP Direct Connect Card (collapsible on narrow screens so TV list stays visible above the fold)
         item(span = { GridItemSpan(1) }) {
+            val showManualBody = isWide || manualExpanded
+            val submitManual = {
+                if (manualIp.isNotBlank()) {
+                    onManualConnect(manualIp, manualName)
+                }
+            }
             SoftCard(radius = TcastRadii.lg) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (!isWide) Modifier.clickable { manualExpanded = !manualExpanded } else Modifier)
                 ) {
                     AccentIconBadge(
                         icon = Icons.Rounded.AddLink,
@@ -228,41 +243,86 @@ fun DevicesScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    if (!isWide) {
+                        StatusPill(
+                            label = if (manualExpanded) "收起" else "展开",
+                            tint = ext.accentPurple,
+                            leadingDot = false
+                        )
+                    }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                AnimatedVisibility(visible = showManualBody) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Spacer(Modifier.height(12.dp))
 
-                if (isWide) {
+                        if (isWide) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                ManualIpField(manualIp, { manualIp = it }, Modifier.weight(1.3f))
+                                ManualNameField(manualName, { manualName = it }, submitManual, Modifier.weight(0.9f))
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                ManualIpField(manualIp, { manualIp = it }, Modifier.fillMaxWidth())
+                                ManualNameField(manualName, { manualName = it }, submitManual, Modifier.fillMaxWidth())
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+
+                        Button(
+                            onClick = submitManual,
+                            enabled = manualIp.isNotBlank(),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ext.buttonPurple,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("直连电视", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Connection Error Banner
+        if (state.connectionState is ConnectionState.Error) {
+            val errMsg = state.connectionState.message
+            item(span = { GridItemSpan(columns) }) {
+                SoftCard(radius = TcastRadii.lg) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        ManualIpField(manualIp, { manualIp = it }, Modifier.weight(1.3f))
-                        ManualNameField(manualName, { manualName = it }, Modifier.weight(0.9f))
+                        AccentIconBadge(
+                            icon = Icons.Rounded.ErrorOutline,
+                            tint = ext.semanticRed
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "局域网连接异常",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ext.semanticRed
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = errMsg,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = ext.textSecondary
+                            )
+                        }
                     }
-                } else {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        ManualIpField(manualIp, { manualIp = it }, Modifier.fillMaxWidth())
-                        ManualNameField(manualName, { manualName = it }, Modifier.fillMaxWidth())
-                    }
-                }
-
-                Spacer(Modifier.height(12.dp))
-
-                Button(
-                    onClick = { onManualConnect(manualIp, manualName) },
-                    enabled = manualIp.isNotBlank(),
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ext.accentPurple,
-                        contentColor = Color.White
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("直连电视", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -526,13 +586,13 @@ fun DevicesScreen(
                                 if (device.isManual) {
                                     IconButton(
                                         onClick = { onRemoveManualDevice(device.ip) },
-                                        modifier = Modifier.size(32.dp)
+                                        modifier = Modifier.size(44.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
                                             contentDescription = "删除手动设备",
                                             tint = ext.textSecondary,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(19.dp)
                                         )
                                     }
                                 }
@@ -572,6 +632,7 @@ private fun ManualIpField(
             )
         },
         singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
         shape = RoundedCornerShape(TcastRadii.sm),
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = ext.primaryBlue,
@@ -587,6 +648,7 @@ private fun ManualIpField(
 private fun ManualNameField(
     value: String,
     onValueChange: (String) -> Unit,
+    onDone: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ext = TcastThemeTokens.colors
@@ -602,6 +664,8 @@ private fun ManualNameField(
             )
         },
         singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
         shape = RoundedCornerShape(TcastRadii.sm),
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = ext.primaryBlue,

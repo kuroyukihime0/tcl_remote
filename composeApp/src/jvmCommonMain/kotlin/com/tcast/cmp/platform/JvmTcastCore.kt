@@ -20,7 +20,12 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.util.cio.readChannel
 import io.ktor.utils.io.ByteReadChannel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -29,10 +34,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -186,10 +193,12 @@ object JvmTcastCore {
                     try {
                         val recv = DatagramPacket(buf, buf.size)
                         socket.receive(recv)
+                        if (!running.get()) break
                         val text = String(recv.data, recv.offset, recv.length, Charsets.UTF_8)
                         val sourceIp = recv.address.hostAddress.orEmpty()
                         when (val parsed = TcastFraming.parseDiscoveryPacket(text, sourceIp, System.currentTimeMillis())) {
                             is DiscoveryPacket.Online -> {
+                                if (!running.get()) break
                                 if (parsed.needsAnsEntryReply) {
                                     // Mirror libtcast.so Broadcast::discoveryDevices: reply unicast IPMSG_ANSENTRY (3)
                                     val ans = TcastFraming.buildDiscoveryProbe(
@@ -201,7 +210,7 @@ object JvmTcastCore {
                                 }
                                 onDeviceFound(parsed.device)
                             }
-                            is DiscoveryPacket.Offline -> onDeviceOffline(parsed.ip)
+                            is DiscoveryPacket.Offline -> if (running.get()) onDeviceOffline(parsed.ip)
                             null -> Unit
                         }
                     } catch (_: SocketTimeoutException) {
@@ -228,6 +237,14 @@ object JvmTcastCore {
         }
     }
 
+    internal inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
     suspend fun connectTcp(
         ip: String,
         port: Int,
@@ -235,71 +252,89 @@ object JvmTcastCore {
         onDisconnected: (String) -> Unit,
         onLog: (String) -> Unit
     ): Result<TcpSession> = withContext(Dispatchers.IO) {
-        runCatching {
-            val socket = Socket()
-            socket.tcpNoDelay = true
-            socket.keepAlive = true
-            socket.connect(InetSocketAddress(ip, port), 5000)
-
-            val closed = AtomicBoolean(false)
-            val cryptoModeRef = AtomicReference(CryptoMode.Plain)
-            val sendLock = Any()
-            val outStream = socket.getOutputStream()
-            val inStream = DataInputStream(socket.getInputStream())
-
-            val reader = thread(name = "TcastTcpRecv-$ip", isDaemon = true) {
-                try {
-                    val header = ByteArray(4)
-                    while (!closed.get()) {
-                        inStream.readFully(header)
-                        val len = TcastFraming.decodeLength(header)
-                        if (len <= 0 || len > 1024 * 1024) {
-                            throw EOFException("非法协议帧长度: $len")
-                        }
-                        val payload = ByteArray(len)
-                        inStream.readFully(payload)
-                        val decoded = decodePayload(payload, cryptoModeRef.get())
-                        onMessage(decoded)
-                    }
-                } catch (e: Exception) {
-                    if (!closed.getAndSet(true)) {
-                        runCatching { socket.close() }
-                        onDisconnected(e.message ?: "远端关闭连接")
-                    }
-                }
+        val socket = Socket()
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { socket.close() }
             }
+        }
+        try {
+            runSuspendCatching {
+                socket.tcpNoDelay = true
+                socket.keepAlive = true
+                socket.connect(InetSocketAddress(ip, port), 5000)
 
-            object : TcpSession {
-                override fun setCryptoMode(mode: CryptoMode) {
-                    cryptoModeRef.set(mode)
-                }
+                val closed = AtomicBoolean(false)
+                val cryptoModeRef = AtomicReference(CryptoMode.Plain)
+                val sendLock = Any()
+                val outStream = socket.getOutputStream()
+                val inStream = DataInputStream(socket.getInputStream())
+                val readerRef = AtomicReference<Thread?>(null)
 
-                override suspend fun sendCommand(rawCommand: String, encrypt: Boolean): Result<Unit> =
-                    withContext(Dispatchers.IO) {
-                        runCatching {
-                            if (closed.get()) error("Socket 已关闭")
-                            val rawBytes = rawCommand.toByteArray(Charsets.UTF_8)
-                            val payload = if (encrypt) {
-                                legacyAesEncrypt(rawBytes) ?: rawBytes
-                            } else {
-                                rawBytes
-                            }
-                            val frame = TcastFraming.encodeFrame(payload)
-                            synchronized(sendLock) {
-                                outStream.write(frame)
-                                outStream.flush()
+                val session = object : TcpSession {
+                    override fun setCryptoMode(mode: CryptoMode) {
+                        cryptoModeRef.set(mode)
+                    }
+
+                    override suspend fun sendCommand(rawCommand: String, encrypt: Boolean): Result<Unit> =
+                        withContext(Dispatchers.IO) {
+                            runSuspendCatching {
+                                if (closed.get()) error("Socket 已关闭")
+                                val rawBytes = rawCommand.toByteArray(Charsets.UTF_8)
+                                val payload = if (encrypt) {
+                                    legacyAesEncrypt(rawBytes)
+                                        ?: error("AES-128-CBC 帧加密失败，已中止发送")
+                                } else {
+                                    rawBytes
+                                }
+                                if (payload.size > TcastFraming.MAX_PAYLOAD_SIZE) {
+                                    error("加密后协议帧超出上限 (${payload.size} > ${TcastFraming.MAX_PAYLOAD_SIZE})")
+                                }
+                                val frame = TcastFraming.encodeFrame(payload)
+                                synchronized(sendLock) {
+                                    outStream.write(frame)
+                                    outStream.flush()
+                                }
                             }
                         }
-                    }
 
-                override fun close() {
-                    if (!closed.getAndSet(true)) {
-                        runCatching { socket.close() }
-                        reader.interrupt()
-                        onLog("TCP Socket 已关闭 ($ip:$port)")
+                    override fun close() {
+                        if (!closed.getAndSet(true)) {
+                            runCatching { socket.close() }
+                            readerRef.get()?.interrupt()
+                            onLog("TCP Socket 已关闭 ($ip:$port)")
+                        }
                     }
                 }
+
+                val reader = thread(name = "TcastTcpRecv-$ip", isDaemon = true) {
+                    try {
+                        val header = ByteArray(4)
+                        while (!closed.get()) {
+                            inStream.readFully(header)
+                            val len = TcastFraming.decodeLength(header)
+                            if (len <= 0 || len > 1024 * 1024) {
+                                throw EOFException("非法协议帧长度: $len")
+                            }
+                            val payload = ByteArray(len)
+                            inStream.readFully(payload)
+                            val decoded = decodePayload(payload, cryptoModeRef.get())
+                            onMessage(decoded)
+                        }
+                    } catch (e: Exception) {
+                        if (!closed.getAndSet(true)) {
+                            runCatching { socket.close() }
+                            onDisconnected(e.message ?: "远端关闭连接")
+                        }
+                    }
+                }
+                readerRef.set(reader)
+                session
+            }.onFailure {
+                runCatching { socket.close() }
             }
+        } finally {
+            cancelHandle.dispose()
         }
     }
 
@@ -342,7 +377,7 @@ object JvmTcastCore {
         md5Override: String? = null
     ): LocalApkItem {
         val md5 = md5Override?.takeIf { it.isNotBlank() } ?: computeMd5(file)
-        val baseName = file.name.removeSuffix(".apk")
+        val baseName = file.name.replace(Regex("\\.apk$", RegexOption.IGNORE_CASE), "")
         val resolvedPkg = packageNameOverride?.takeIf { it.isNotBlank() }
             ?: ApkManifestParser.extractPackageName(file)
             ?: inferPackageName(baseName)
@@ -363,7 +398,10 @@ object JvmTcastCore {
     }.getOrDefault(false)
 
     private fun inferPackageName(baseName: String): String {
-        val sanitized = baseName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9._]"), "")
+        val sanitized = baseName.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9._]"), "")
+            .trim('.')
+        if (sanitized.isEmpty()) return "com.local.apk.app"
         return if (sanitized.contains(".")) sanitized else "com.local.apk.$sanitized"
     }
 
@@ -387,7 +425,7 @@ object JvmTcastCore {
         currentVersion: String,
         isAndroid: Boolean
     ): Result<GitHubReleaseInfo?> = withContext(Dispatchers.IO) {
-        runCatching {
+        runSuspendCatching {
             val latestResp = requestGitHubApi(
                 url = "https://api.github.com/repos/$repoSlug/releases/latest",
                 currentVersion = currentVersion
@@ -411,7 +449,7 @@ object JvmTcastCore {
                 else -> error(formatGitHubHttpError(latestResp.first, latestResp.second))
             }
 
-            if (releaseObj == null) return@runCatching null
+            if (releaseObj == null) return@runSuspendCatching null
 
             val tagName = releaseObj["tag_name"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
             val versionName = tagName.removePrefix("v").removePrefix("V").ifBlank { tagName }
@@ -461,11 +499,28 @@ object JvmTcastCore {
         return try {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val body = stream?.use { readStreamLimited(it, 2 * 1024 * 1024).toString(Charsets.UTF_8) }.orEmpty()
             code to body
         } finally {
             conn.disconnect()
         }
+    }
+
+    internal fun readStreamLimited(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            val allowed = (maxBytes - total).coerceAtLeast(0)
+            if (allowed == 0) break
+            val toWrite = minOf(read, allowed)
+            out.write(buf, 0, toWrite)
+            total += toWrite
+            if (total >= maxBytes) break
+        }
+        return out.toByteArray()
     }
 
     private fun formatGitHubHttpError(code: Int, body: String): String {
@@ -523,11 +578,13 @@ internal object ApkManifestParser {
     private const val CHUNK_STRING_POOL = 0x0001
     private const val CHUNK_START_ELEMENT = 0x0102
     private const val TYPE_STRING = 0x03
+    private const val MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 
     fun extractPackageName(apkFile: File): String? = runCatching {
         ZipFile(apkFile).use { zip ->
             val entry = zip.getEntry("AndroidManifest.xml") ?: return null
-            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+            if (entry.size > MAX_MANIFEST_BYTES) return null
+            val bytes = zip.getInputStream(entry).use { JvmTcastCore.readStreamLimited(it, MAX_MANIFEST_BYTES) }
             parsePackageFromAxml(bytes)
         }
     }.getOrNull()
@@ -537,37 +594,39 @@ internal object ApkManifestParser {
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val rootType = buf.short.toInt() and 0xFFFF
         val rootHeaderSize = buf.short.toInt() and 0xFFFF
-        if (rootType != CHUNK_XML || rootHeaderSize < 8) return null
+        if (rootType != CHUNK_XML || rootHeaderSize < 8 || rootHeaderSize > data.size) return null
 
         var offset = rootHeaderSize
         var strings: List<String> = emptyList()
 
-        while (offset + 8 <= data.size) {
+        while (offset <= data.size - 8) {
             val chunkType = buf.getShort(offset).toInt() and 0xFFFF
             val headerSize = buf.getShort(offset + 2).toInt() and 0xFFFF
             val chunkSize = buf.getInt(offset + 4)
-            if (chunkSize < 8 || offset + chunkSize > data.size) break
+            if (chunkSize < 8 || chunkSize > data.size - offset || headerSize < 8 || headerSize > chunkSize) break
+            val chunkEnd = offset + chunkSize
 
             when (chunkType) {
                 CHUNK_STRING_POOL -> {
-                    strings = parseStringPool(data, offset)
+                    strings = parseStringPool(data, offset, headerSize, chunkSize)
                 }
                 CHUNK_START_ELEMENT -> {
-                    // ResXMLTree_node (headerSize=16) followed by ResXMLTree_attrExt (20 bytes).
-                    // attrStart is measured relative to the start of ResXMLTree_attrExt (offset + headerSize).
                     val extBase = offset + headerSize
-                    if (strings.isNotEmpty() && extBase + 20 <= offset + chunkSize) {
+                    if (strings.isNotEmpty() && extBase <= chunkEnd - 20) {
                         val nameIdx = buf.getInt(extBase + 4)
                         val elemName = strings.getOrNull(nameIdx)
                         if (elemName == "manifest") {
                             val attrStart = buf.getShort(extBase + 8).toInt() and 0xFFFF
                             val attrSize = buf.getShort(extBase + 10).toInt() and 0xFFFF
                             val attrCount = buf.getShort(extBase + 12).toInt() and 0xFFFF
-                            val attrsBase = extBase + attrStart
-                            if (attrSize >= 20 && attrsBase >= extBase) {
+                            val attrsBase = extBase.toLong() + attrStart.toLong()
+                            if (attrSize >= 20 && attrsBase >= extBase.toLong()) {
                                 for (i in 0 until attrCount) {
-                                    val aOff = attrsBase + i * attrSize
-                                    if (aOff + 20 > offset + chunkSize) break
+                                    val aOffLong = attrsBase + i.toLong() * attrSize.toLong()
+                                    if (aOffLong < 0L || aOffLong > chunkEnd.toLong() - 20L) break
+                                    val aOff = aOffLong.toInt()
+                                    val nsIdx = buf.getInt(aOff)
+                                    if (nsIdx != -1) continue
                                     val attrNameIdx = buf.getInt(aOff + 4)
                                     val rawValIdx = buf.getInt(aOff + 8)
                                     val valType = buf.get(aOff + 15).toInt() and 0xFF
@@ -586,66 +645,76 @@ internal object ApkManifestParser {
                     }
                 }
             }
-            offset += chunkSize
+            offset = chunkEnd
         }
         return null
     }
 
-    private fun parseStringPool(data: ByteArray, chunkOffset: Int): List<String> {
+    private fun parseStringPool(data: ByteArray, chunkOffset: Int, headerSize: Int, chunkSize: Int): List<String> {
+        if (headerSize < 28 || chunkSize < headerSize) return emptyList()
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-        val stringCount = buf.getInt(chunkOffset + 8)
+        val chunkEnd = chunkOffset + chunkSize
+        val rawStringCount = buf.getInt(chunkOffset + 8)
         val flags = buf.getInt(chunkOffset + 16)
         val stringsStart = buf.getInt(chunkOffset + 20)
+        if (stringsStart < headerSize || stringsStart > chunkSize) return emptyList()
+
+        val maxPossibleStrings = ((stringsStart - headerSize) / 4).coerceAtLeast(0)
+        val stringCount = rawStringCount.coerceIn(0, maxPossibleStrings)
         val isUtf8 = (flags and (1 shl 8)) != 0
-        val offsetsBase = chunkOffset + 28
+        val offsetsBase = chunkOffset + headerSize
         val dataBase = chunkOffset + stringsStart
-        val result = ArrayList<String>(stringCount.coerceAtLeast(0))
+        val result = ArrayList<String>(stringCount)
 
         for (i in 0 until stringCount) {
-            if (offsetsBase + i * 4 + 4 > data.size) break
-            val strRelOffset = buf.getInt(offsetsBase + i * 4)
+            val offsetSlot = offsetsBase + i * 4
+            if (offsetSlot > chunkEnd - 4) break
+            val strRelOffset = buf.getInt(offsetSlot)
+            if (strRelOffset < 0 || strRelOffset > chunkEnd - dataBase) {
+                result.add("")
+                continue
+            }
             var pos = dataBase + strRelOffset
-            if (pos < 0 || pos >= data.size) {
+            if (pos < dataBase || pos >= chunkEnd) {
                 result.add("")
                 continue
             }
             if (isUtf8) {
-                // Skip UTF-16 char length (1 or 2 bytes)
                 val first = data[pos].toInt() and 0xFF
                 pos += if ((first and 0x80) != 0) 2 else 1
-                if (pos >= data.size) {
+                if (pos >= chunkEnd) {
                     result.add("")
                     continue
                 }
-                // Read UTF-8 byte length (1 or 2 bytes)
                 var byteLen = data[pos].toInt() and 0xFF
                 pos += 1
                 if ((byteLen and 0x80) != 0) {
-                    if (pos >= data.size) {
+                    if (pos >= chunkEnd) {
                         result.add("")
                         continue
                     }
                     byteLen = ((byteLen and 0x7F) shl 8) or (data[pos].toInt() and 0xFF)
                     pos += 1
                 }
-                val safeLen = byteLen.coerceIn(0, (data.size - pos).coerceAtLeast(0))
+                val safeLen = byteLen.coerceIn(0, (chunkEnd - pos).coerceAtLeast(0))
                 result.add(String(data, pos, safeLen, Charsets.UTF_8))
             } else {
-                if (pos + 2 > data.size) {
+                if (pos > chunkEnd - 2) {
                     result.add("")
                     continue
                 }
                 var charLen = buf.getShort(pos).toInt() and 0xFFFF
                 pos += 2
                 if ((charLen and 0x8000) != 0) {
-                    if (pos + 2 > data.size) {
+                    if (pos > chunkEnd - 2) {
                         result.add("")
                         continue
                     }
                     charLen = ((charLen and 0x7FFF) shl 16) or (buf.getShort(pos).toInt() and 0xFFFF)
                     pos += 2
                 }
-                val byteLen = (charLen * 2).coerceIn(0, (data.size - pos).coerceAtLeast(0))
+                val maxBytes = (chunkEnd - pos).coerceAtLeast(0).toLong()
+                val byteLen = (charLen.toLong() * 2L).coerceIn(0L, maxBytes).toInt()
                 result.add(String(data, pos, byteLen, Charsets.UTF_16LE))
             }
         }
@@ -661,9 +730,12 @@ internal object ApkManifestParser {
  */
 class KtorApkHttpServer : ApkHttpServer {
     private val files = ConcurrentHashMap<String, Pair<File, String>>()
+    private val startMutex = Mutex()
     private val serverLock = Any()
     @Volatile
     private var server: EmbeddedServer<*, *>? = null
+    @Volatile
+    private var stopGeneration: Long = 0L
     @Volatile
     private var hostIp: String = "127.0.0.1"
 
@@ -674,22 +746,40 @@ class KtorApkHttpServer : ApkHttpServer {
     override val isRunning: Boolean
         get() = server != null
 
-    override suspend fun start(localIp: String): Int = withContext(Dispatchers.IO) {
-        hostIp = localIp
-        server?.let { return@withContext port }
+    override suspend fun start(localIp: String): Int = startMutex.withLock {
+        withContext(Dispatchers.IO) {
+            hostIp = localIp
+            server?.let { return@withContext port }
+            val genBeforeStart = stopGeneration
 
-        val instance = runCatching {
-            createAndStartServer(preferredPort = 18653)
-        }.getOrElse {
-            createAndStartServer(preferredPort = 0)
+            val instance = JvmTcastCore.runSuspendCatching {
+                createAndStartServer(preferredPort = 18653)
+            }.getOrElse {
+                createAndStartServer(preferredPort = 0)
+            }
+
+            try {
+                val boundPort = instance.engine.resolvedConnectors().firstOrNull()?.port
+                    ?: error("Ktor APK 服务器未能绑定监听端口")
+                var abortedByStop = false
+                synchronized(serverLock) {
+                    if (stopGeneration != genBeforeStart) {
+                        abortedByStop = true
+                    } else {
+                        server = instance
+                        port = boundPort
+                    }
+                }
+                if (abortedByStop) {
+                    runCatching { instance.stop(100, 300) }
+                    error("Ktor APK 服务器在启动期间已停止")
+                }
+                boundPort
+            } catch (t: Throwable) {
+                runCatching { instance.stop(100, 300) }
+                throw t
+            }
         }
-        val boundPort = instance.engine.resolvedConnectors().firstOrNull()?.port
-            ?: error("Ktor APK 服务器未能绑定监听端口")
-        synchronized(serverLock) {
-            server = instance
-            port = boundPort
-        }
-        boundPort
     }
 
     private fun createAndStartServer(preferredPort: Int): EmbeddedServer<*, *> {
@@ -730,6 +820,7 @@ class KtorApkHttpServer : ApkHttpServer {
 
     override fun stop() {
         val toStop = synchronized(serverLock) {
+            stopGeneration++
             val s = server
             server = null
             files.clear()

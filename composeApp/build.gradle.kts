@@ -91,7 +91,7 @@ val generateAppBuildInfo by tasks.registering {
             package com.tcast.cmp
 
             object AppBuildInfo {
-                const val VERSION_NAME: String = "$versionValue"
+                const val VERSION_NAME: String = "${esc(versionValue)}"
                 const val GITHUB_REPO: String = "kuroyukihime0/tcl_remote"
                 const val GITHUB_REPO_URL: String = "https://github.com/kuroyukihime0/tcl_remote"
                 const val GITHUB_RELEASES_URL: String = "https://github.com/kuroyukihime0/tcl_remote/releases"
@@ -110,7 +110,7 @@ kotlin {
     android {
         namespace = "com.tcast.cmp.shared"
         compileSdk {
-            version = release(37) {
+            version = release(libs.versions.android.compileSdk.get().toInt()) {
                 minorApiLevel = 1
             }
         }
@@ -178,18 +178,30 @@ compose.desktop {
             // Include jdk.crypto.ec, jdk.unsupported, java.management, etc. for HTTPS & Ktor CIO
             includeAllModules = true
             val rawVer = resolvedAppVersion.substringBefore("-")
-            packageVersion = rawVer.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) } ?: "1.3.0"
+            packageVersion = rawVer.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) }
+                ?: throw GradleException("Invalid desktop packageVersion '$resolvedAppVersion' (expected MAJOR.MINOR.PATCH)")
 
             macOS {
                 bundleID = "com.tcast.cmp"
                 iconFile.set(project.file("src/desktopMain/resources/app_icon.icns"))
+                infoPlist {
+                    extraKeysRawXml = """
+                        <key>NSLocalNetworkUsageDescription</key>
+                        <string>TcastDeck 需要访问本地局域网以发现并控制同一网络下的 TCL 电视设备。</string>
+                    """.trimIndent()
+                }
             }
             windows {
                 menuGroup = "TcastDeck"
+                shortcut = true
+                dirChooser = true
                 upgradeUuid = "9a470310-4299-46fb-8e97-6faf814d94d7"
                 iconFile.set(project.file("src/desktopMain/resources/app_icon.ico"))
             }
             linux {
+                packageName = "tcastdeck"
+                debMaintainer = "TcastDeck Maintainers <noreply@github.com>"
+                appCategory = "Utility"
                 iconFile.set(project.file("src/desktopMain/resources/app_icon.png"))
             }
         }

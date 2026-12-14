@@ -8,8 +8,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -75,10 +77,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -107,6 +112,12 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.hypot
 
+private sealed interface LanImageDecodeState {
+    data object Decoding : LanImageDecodeState
+    data class Decoded(val bitmap: ImageBitmap) : LanImageDecodeState
+    data object Failed : LanImageDecodeState
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RemoteScreen(
@@ -124,6 +135,7 @@ fun RemoteScreen(
     val ext = TcastThemeTokens.colors
     var modeIndex by rememberSaveable { mutableStateOf(0) } // 0 = 方向轮盘, 1 = 触控手势板
     var inputText by rememberSaveable { mutableStateOf("") }
+    var showPowerConfirm by remember { mutableStateOf(false) }
     val isConnected = state.connectionState is ConnectionState.Connected
     val hapticEnabled = state.settings.hapticFeedbackEnabled
 
@@ -193,8 +205,13 @@ fun RemoteScreen(
             ) {
                 RemoteCoreCard(
                     modeIndex = modeIndex,
+                    isConnected = isConnected,
                     onModeChange = { modeIndex = it },
                     onSendKey = triggerKey,
+                    onRequestPower = {
+                        if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Click)
+                        showPowerConfirm = true
+                    },
                     modifier = Modifier.weight(1.1f)
                 )
                 Column(
@@ -212,8 +229,13 @@ fun RemoteScreen(
         } else {
             RemoteCoreCard(
                 modeIndex = modeIndex,
+                isConnected = isConnected,
                 onModeChange = { modeIndex = it },
                 onSendKey = triggerKey,
+                onRequestPower = {
+                    if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Click)
+                    showPowerConfirm = true
+                },
                 modifier = Modifier.fillMaxWidth()
             )
             TextInputCard(
@@ -225,12 +247,44 @@ fun RemoteScreen(
         }
     }
 
+    if (showPowerConfirm) {
+        val deviceName = (state.connectionState as? ConnectionState.Connected)?.device?.name ?: "当前电视"
+        AlertDialog(
+            onDismissRequest = { showPowerConfirm = false },
+            title = { Text("确认发送电源键？", fontWeight = FontWeight.Bold) },
+            text = { Text("将向「$deviceName」发送电源/待机指令（149>>11）。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPowerConfirm = false
+                        triggerKey(RemoteKey.Power)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ext.buttonDanger,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("确认发送")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPowerConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
     val lanShot = state.lanSnapshotPreview
     if (lanShot != null) {
-        val decoded by produceState<ImageBitmap?>(initialValue = null, key1 = lanShot.imageBytes) {
-            value = withContext(Dispatchers.Default) {
+        val decodeState by produceState<LanImageDecodeState>(
+            initialValue = LanImageDecodeState.Decoding,
+            key1 = lanShot.imageBytes
+        ) {
+            val bmp = withContext(Dispatchers.Default) {
                 PlatformBridge.decodeImageBitmap(lanShot.imageBytes)
             }
+            value = if (bmp != null) LanImageDecodeState.Decoded(bmp) else LanImageDecodeState.Failed
         }
         AlertDialog(
             onDismissRequest = onDismissLanSnapshot,
@@ -244,16 +298,43 @@ fun RemoteScreen(
                         .background(ext.terminalCanvas),
                     contentAlignment = Alignment.Center
                 ) {
-                    val bmp = decoded
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = "局域网电视截屏",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Text("正在解码截屏...", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    when (val ds = decodeState) {
+                        LanImageDecodeState.Decoding -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = ext.accentCyan,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Text("正在解码截屏...", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                            }
+                        }
+                        is LanImageDecodeState.Decoded -> {
+                            Image(
+                                bitmap = ds.bitmap,
+                                contentDescription = "局域网电视截屏",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        LanImageDecodeState.Failed -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.ErrorOutline, null, tint = ext.semanticRed, modifier = Modifier.size(26.dp))
+                                Text(
+                                    text = "图片解码失败，可点击下方「浏览器打开原图」查看",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFFCA5A5),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
                     }
                 }
             },
@@ -274,8 +355,10 @@ fun RemoteScreen(
 @Composable
 private fun RemoteCoreCard(
     modeIndex: Int,
+    isConnected: Boolean,
     onModeChange: (Int) -> Unit,
     onSendKey: (RemoteKey) -> Unit,
+    onRequestPower: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ext = TcastThemeTokens.colors
@@ -295,7 +378,7 @@ private fun RemoteCoreCard(
                 icon = Icons.Rounded.PowerSettingsNew,
                 label = "电源",
                 tint = ext.semanticRed,
-                onClick = { onSendKey(RemoteKey.Power) }
+                onClick = onRequestPower
             )
         }
 
@@ -306,7 +389,7 @@ private fun RemoteCoreCard(
             contentAlignment = Alignment.Center
         ) {
             if (modeIndex == 0) {
-                DpadWheel(onSendKey = onSendKey)
+                DpadWheel(isConnected = isConnected, onSendKey = onSendKey)
             } else {
                 GestureTouchPad(onSendKey = onSendKey)
             }
@@ -368,11 +451,15 @@ private fun RemoteCoreCard(
 }
 
 @Composable
-private fun DpadWheel(onSendKey: (RemoteKey) -> Unit) {
+private fun DpadWheel(
+    isConnected: Boolean,
+    onSendKey: (RemoteKey) -> Unit
+) {
     val ext = TcastThemeTokens.colors
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val currentOnSendKey by rememberUpdatedState(onSendKey)
+    val currentIsConnected by rememberUpdatedState(isConnected)
     var pressedKey by remember { mutableStateOf<RemoteKey?>(null) }
 
     val wheelDiameter = 240.dp
@@ -407,39 +494,62 @@ private fun DpadWheel(onSendKey: (RemoteKey) -> Unit) {
     Box(
         modifier = Modifier
             .size(wheelDiameter)
-            .semantics { contentDescription = "方向轮盘与确认键" }
+            .semantics {
+                contentDescription = "方向轮盘与确认键"
+                customActions = listOf(
+                    CustomAccessibilityAction("方向上") { currentOnSendKey(RemoteKey.Up); true },
+                    CustomAccessibilityAction("方向下") { currentOnSendKey(RemoteKey.Down); true },
+                    CustomAccessibilityAction("方向左") { currentOnSendKey(RemoteKey.Left); true },
+                    CustomAccessibilityAction("方向右") { currentOnSendKey(RemoteKey.Right); true },
+                    CustomAccessibilityAction("确认 OK") { currentOnSendKey(RemoteKey.Ok); true }
+                )
+            }
             .clip(CircleShape)
             .background(ext.subtleSurface)
             .border(1.dp, ext.cardBorder, CircleShape)
             .pointerInput(okHitRadiusPx) {
-                detectTapGestures(
-                    onPress = { offset ->
-                        val key = hitTestKey(offset, size) ?: return@detectTapGestures
-                        pressedKey = key
-                        var repeated = false
-                        val repeatJob = if (key != RemoteKey.Ok) {
-                            scope.launch {
-                                delay(380L)
-                                while (isActive) {
-                                    repeated = true
-                                    currentOnSendKey(key)
-                                    delay(135L)
-                                }
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val initialKey = hitTestKey(down.position, size) ?: return@awaitEachGesture
+                    // Consume immediately so HorizontalPager / verticalScroll cannot steal D-Pad touches
+                    down.consume()
+                    pressedKey = initialKey
+                    // Fire 1st key immediately on press for crisp remote responsiveness
+                    currentOnSendKey(initialKey)
+
+                    var repeatJob = if (initialKey != RemoteKey.Ok && currentIsConnected) {
+                        scope.launch {
+                            delay(380L)
+                            while (isActive && currentIsConnected) {
+                                currentOnSendKey(initialKey)
+                                delay(135L)
                             }
-                        } else {
-                            null
                         }
-                        val released = try {
-                            tryAwaitRelease()
-                        } finally {
-                            repeatJob?.cancel()
-                            pressedKey = null
-                        }
-                        if (released && !repeated) {
-                            currentOnSendKey(key)
-                        }
+                    } else {
+                        null
                     }
-                )
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            val currentKey = hitTestKey(change.position, size)
+                            if (currentKey != initialKey) {
+                                repeatJob?.cancel()
+                                repeatJob = null
+                                pressedKey = null
+                            }
+                        }
+                    } finally {
+                        repeatJob?.cancel()
+                        pressedKey = null
+                    }
+                }
             },
         contentAlignment = Alignment.Center
     ) {
@@ -545,7 +655,7 @@ private fun DpadWheel(onSendKey: (RemoteKey) -> Unit) {
                     scaleY = okScale
                 },
             shape = CircleShape,
-            color = if (pressedKey == RemoteKey.Ok) ext.primaryBlue.copy(alpha = 0.88f) else ext.primaryBlue,
+            color = if (pressedKey == RemoteKey.Ok) ext.buttonPrimary.copy(alpha = 0.88f) else ext.buttonPrimary,
             border = BorderStroke(3.dp, ext.cardSurface)
         ) {
             Box(contentAlignment = Alignment.Center) {
@@ -558,9 +668,23 @@ private fun DpadWheel(onSendKey: (RemoteKey) -> Unit) {
 @Composable
 private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
     val ext = TcastThemeTokens.colors
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val currentOnSendKey by rememberUpdatedState(onSendKey)
-    var totalDx by remember { mutableStateOf(0f) }
-    var totalDy by remember { mutableStateOf(0f) }
+    val swipeThresholdPx = remember(density) { with(density) { 32.dp.toPx() } }
+    val tapSlopPx = remember(density) { with(density) { 14.dp.toPx() } }
+    var lastGestureKey by remember { mutableStateOf<RemoteKey?>(null) }
+
+    fun emitGesture(key: RemoteKey) {
+        currentOnSendKey(key)
+        lastGestureKey = key
+        scope.launch {
+            delay(240L)
+            if (lastGestureKey == key) {
+                lastGestureKey = null
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -568,45 +692,73 @@ private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
             .height(220.dp)
             .clip(RoundedCornerShape(TcastRadii.lg))
             .background(ext.subtleSurface)
-            .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.lg))
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = { currentOnSendKey(RemoteKey.Ok) },
-                    onDoubleTap = { currentOnSendKey(RemoteKey.Back) }
-                )
-            }
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragStart = {
-                        totalDx = 0f
-                        totalDy = 0f
-                    },
-                    onDrag = { _, dragAmount ->
-                        totalDx += dragAmount.x
-                        totalDy += dragAmount.y
-                    },
-                    onDragEnd = {
-                        val threshold = 48f
-                        if (abs(totalDx) > abs(totalDy) && abs(totalDx) > threshold) {
-                            currentOnSendKey(if (totalDx > 0) RemoteKey.Right else RemoteKey.Left)
-                        } else if (abs(totalDy) > threshold) {
-                            currentOnSendKey(if (totalDy > 0) RemoteKey.Down else RemoteKey.Up)
+            .border(
+                width = if (lastGestureKey != null) 1.5.dp else 1.dp,
+                color = if (lastGestureKey != null) ext.primaryBlue.copy(alpha = 0.55f) else ext.cardBorder,
+                shape = RoundedCornerShape(TcastRadii.lg)
+            )
+            .pointerInput(swipeThresholdPx, tapSlopPx) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val startPos = down.position
+                    var lastPos = startPos
+                    var maxDistance = 0f
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        lastPos = change.position
+                        val dist = hypot(lastPos.x - startPos.x, lastPos.y - startPos.y)
+                        if (dist > maxDistance) maxDistance = dist
+                        change.consume()
+                        if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                            break
                         }
                     }
-                )
+                    val dx = lastPos.x - startPos.x
+                    val dy = lastPos.y - startPos.y
+                    if (maxDistance <= tapSlopPx) {
+                        emitGesture(RemoteKey.Ok)
+                    } else if (abs(dx) > abs(dy) && abs(dx) >= swipeThresholdPx) {
+                        emitGesture(if (dx > 0f) RemoteKey.Right else RemoteKey.Left)
+                    } else if (abs(dy) >= swipeThresholdPx) {
+                        emitGesture(if (dy > 0f) RemoteKey.Down else RemoteKey.Up)
+                    }
+                }
             },
         contentAlignment = Alignment.Center
     ) {
+        val feedbackIcon = when (lastGestureKey) {
+            RemoteKey.Up -> Icons.Rounded.KeyboardArrowUp
+            RemoteKey.Down -> Icons.Rounded.KeyboardArrowDown
+            RemoteKey.Left -> Icons.AutoMirrored.Rounded.KeyboardArrowLeft
+            RemoteKey.Right -> Icons.AutoMirrored.Rounded.KeyboardArrowRight
+            else -> Icons.Rounded.TouchApp
+        }
+        val feedbackLabel = when (lastGestureKey) {
+            RemoteKey.Up -> "上"
+            RemoteKey.Down -> "下"
+            RemoteKey.Left -> "左"
+            RemoteKey.Right -> "右"
+            RemoteKey.Ok -> "OK"
+            else -> "滑动控制方向 · 单击确认"
+        }
         Column(
             modifier = Modifier.padding(horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Rounded.TouchApp, null, tint = ext.primaryBlue, modifier = Modifier.size(32.dp))
+            Icon(
+                imageVector = feedbackIcon,
+                contentDescription = null,
+                tint = ext.primaryBlue,
+                modifier = Modifier.size(34.dp)
+            )
             Text(
-                text = "滑动控制方向 · 单击确认 · 双击返回",
+                text = feedbackLabel,
                 fontSize = 13.sp,
-                color = ext.textSecondary,
+                fontWeight = if (lastGestureKey != null) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (lastGestureKey != null) ext.primaryBlue else ext.textSecondary,
                 textAlign = TextAlign.Center
             )
         }
@@ -660,7 +812,7 @@ private fun TextInputCard(
                 onClick = onSubmit,
                 enabled = inputText.isNotBlank(),
                 shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue, contentColor = Color.White),
+                colors = ButtonDefaults.buttonColors(containerColor = ext.buttonPrimary, contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "发送", modifier = Modifier.size(18.dp))
@@ -774,7 +926,8 @@ private fun RemotePillButton(
                 fontWeight = FontWeight.Medium,
                 color = ext.textPrimary,
                 maxLines = 1,
-                softWrap = false
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
