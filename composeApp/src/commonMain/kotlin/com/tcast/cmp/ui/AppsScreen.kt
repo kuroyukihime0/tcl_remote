@@ -25,16 +25,19 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Http
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,7 +49,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tcast.cmp.protocol.ApkPushStatus
+import com.tcast.cmp.protocol.ConnectionState
 import com.tcast.cmp.protocol.LocalApkItem
+import com.tcast.cmp.protocol.TcastCommands
 import com.tcast.cmp.protocol.TcastUiState
 import com.tcast.cmp.protocol.TvAppInfo
 import com.tcast.cmp.theme.AccentIconBadge
@@ -68,7 +73,9 @@ fun AppsScreen(
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
-    var tabIndex by remember { mutableStateOf(0) } // 0 = 本地 APK 推送, 1 = 电视已装应用
+    var tabIndex by rememberSaveable { mutableStateOf(0) } // 0 = 本地 APK 推送, 1 = 电视已装应用
+    var pendingUninstallApp by remember { mutableStateOf<TvAppInfo?>(null) }
+    val isConnected = state.connectionState is ConnectionState.Connected
     val columns = if (isWide) 2 else 1
 
     LazyVerticalGrid(
@@ -126,7 +133,7 @@ fun AppsScreen(
 
                     Text(
                         text = if (state.apkServerRunning) {
-                            "局域网分发地址：http://${state.networkInfo.localIp}:${state.apkServerPort}/apk/{md5}"
+                            "局域网分发地址：http://${state.networkInfo.localIp ?: "127.0.0.1"}:${state.apkServerPort}/apk/{md5}"
                         } else {
                             "推送时自动启动本地 HTTP 服务，并通过 223>>INSTALL 指令通知电视局域网拉取安装"
                         },
@@ -214,7 +221,7 @@ fun AppsScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${apk.packageName} · ${formatBytes(apk.sizeBytes)}",
+                                        text = "${apk.packageName} · ${TcastCommands.formatBytesReadable(apk.sizeBytes)}",
                                         fontSize = 12.sp,
                                         color = ext.textSecondary,
                                         maxLines = 1,
@@ -236,8 +243,10 @@ fun AppsScreen(
 
                         Spacer(Modifier.height(12.dp))
 
+                        val isBusyPushing = apk.status == ApkPushStatus.Downloading || apk.status == ApkPushStatus.Installing
                         Button(
                             onClick = { onPushApk(apk) },
+                            enabled = isConnected && !isBusyPushing,
                             shape = CircleShape,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ext.accentCyan,
@@ -247,7 +256,14 @@ fun AppsScreen(
                         ) {
                             Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("推送安装到电视", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = when {
+                                    isBusyPushing -> apk.status.label
+                                    !isConnected -> "请先连接电视"
+                                    else -> "推送安装到电视"
+                                },
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }
@@ -387,7 +403,7 @@ fun AppsScreen(
                                 }
                                 if (!app.isSystemApp) {
                                     OutlinedButton(
-                                        onClick = { onUninstallTvApp(app) },
+                                        onClick = { pendingUninstallApp = app },
                                         shape = CircleShape,
                                         border = BorderStroke(1.dp, ext.semanticRed.copy(alpha = 0.4f)),
                                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
@@ -404,12 +420,29 @@ fun AppsScreen(
             }
         }
     }
-}
 
-private fun formatBytes(bytes: Long): String {
-    return when {
-        bytes >= 1024 * 1024 -> "${(bytes * 10 / (1024 * 1024)) / 10.0} MB"
-        bytes >= 1024 -> "${bytes / 1024} KB"
-        else -> "$bytes B"
+    val toUninstall = pendingUninstallApp
+    if (toUninstall != null) {
+        AlertDialog(
+            onDismissRequest = { pendingUninstallApp = null },
+            title = { Text("确认卸载电视应用？", fontWeight = FontWeight.Bold) },
+            text = { Text("将向电视发送卸载指令：${toUninstall.name} (${toUninstall.packageName})") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingUninstallApp = null
+                        onUninstallTvApp(toUninstall)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ext.semanticRed)
+                ) {
+                    Text("确认卸载")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUninstallApp = null }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }

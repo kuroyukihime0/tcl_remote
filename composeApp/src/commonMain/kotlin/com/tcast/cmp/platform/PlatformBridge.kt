@@ -28,7 +28,7 @@ interface TcpSession {
 interface ApkHttpServer {
     val isRunning: Boolean
     val port: Int
-    fun start(localIp: String): Int
+    suspend fun start(localIp: String): Int
     fun registerApk(md5: String, filePath: String, fileName: String): String
     fun stop()
 }
@@ -36,6 +36,7 @@ interface ApkHttpServer {
 expect object PlatformBridge {
     val isDesktop: Boolean
     fun getDeviceName(): String
+    fun getSystemVersionString(): String
     fun currentTimeMillis(): Long
     fun formatClockTime(millis: Long): String
     fun getLanNetworkInfo(): NetworkInfo

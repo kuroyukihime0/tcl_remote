@@ -1,12 +1,14 @@
 package com.tcast.cmp
 
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,10 +16,20 @@ import com.tcast.cmp.platform.AndroidPlatformHooks
 import com.tcast.cmp.platform.JvmTcastCore
 import com.tcast.cmp.protocol.LocalApkItem
 import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
     private var pendingApkCallback: ((LocalApkItem?) -> Unit)? = null
     private var backInterceptor: (() -> Boolean)? = null
+    private var registeredPickerAction: (((LocalApkItem?) -> Unit) -> Unit)? = null
+
+    private val backCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            backInterceptor?.invoke()
+        }
+    }
 
     private val openApkLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -28,18 +40,27 @@ class MainActivity : ComponentActivity() {
             callback?.invoke(null)
             return@registerForActivityResult
         }
-        val cachedFile = copyUriToCache(uri)
-        if (cachedFile != null) {
+        // Perform streaming file copy, single-pass MD5 calculation, and APK validation off the main thread
+        thread(name = "TcastApkCopy", isDaemon = true) {
+            val copyResult = copyUriToCacheWithMd5(uri)
+            if (copyResult == null) {
+                runOnUiThread { callback(null) }
+                return@thread
+            }
+            val (cachedFile, md5, displayName) = copyResult
+            if (!JvmTcastCore.isValidApkFile(cachedFile)) {
+                runCatching { cachedFile.delete() }
+                runOnUiThread { callback(null) }
+                return@thread
+            }
             val (pkgName, appLabel) = extractApkMetadata(cachedFile)
-            callback(
-                JvmTcastCore.buildLocalApkItem(
-                    file = cachedFile,
-                    packageNameOverride = pkgName,
-                    appNameOverride = appLabel
-                )
-            )
-        } else {
-            callback(null)
+            val item = JvmTcastCore.buildLocalApkItem(
+                file = cachedFile,
+                packageNameOverride = pkgName,
+                appNameOverride = appLabel ?: displayName.removeSuffix(".apk"),
+                md5Override = md5
+            ).copy(fileName = displayName)
+            runOnUiThread { callback(item) }
         }
     }
 
@@ -47,34 +68,46 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        // Clean stale cached APK push files on fresh app launch
+        thread(name = "TcastCacheCleanup", isDaemon = true) {
+            runCatching {
+                File(cacheDir, "apk_push").listFiles()?.forEach { it.delete() }
+            }
+        }
+
         AndroidPlatformHooks.appContext = applicationContext
-        AndroidPlatformHooks.apkPickerLauncher = { callback ->
+        val pickerAction: ((LocalApkItem?) -> Unit) -> Unit = { callback ->
             pendingApkCallback = callback
             openApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
         }
+        registeredPickerAction = pickerAction
+        AndroidPlatformHooks.apkPickerLauncher = pickerAction
 
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                val handled = backInterceptor?.invoke() == true
-                if (!handled) {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
-                    isEnabled = true
-                }
-            }
-        })
+        onBackPressedDispatcher.addCallback(this, backCallback)
 
         setContent {
             App(
                 onRegisterBackInterceptor = { interceptor ->
                     backInterceptor = interceptor
+                    backCallback.isEnabled = interceptor != null
+                },
+                onSystemBarThemeChanged = { useDarkBars ->
+                    val style = if (useDarkBars) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    }
+                    enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
                 }
             )
         }
     }
 
     override fun onDestroy() {
-        AndroidPlatformHooks.apkPickerLauncher = null
+        if (AndroidPlatformHooks.apkPickerLauncher === registeredPickerAction) {
+            AndroidPlatformHooks.apkPickerLauncher = null
+        }
+        registeredPickerAction = null
         super.onDestroy()
     }
 
@@ -92,7 +125,7 @@ class MainActivity : ComponentActivity() {
             val label = if (appInfo != null) {
                 appInfo.sourceDir = apkFile.absolutePath
                 appInfo.publicSourceDir = apkFile.absolutePath
-                pm.getApplicationLabel(appInfo)?.toString()?.takeIf { it.isNotBlank() }
+                pm.getApplicationLabel(appInfo).toString().takeIf { it.isNotBlank() }
             } else {
                 null
             }
@@ -100,19 +133,29 @@ class MainActivity : ComponentActivity() {
         }.getOrElse { null to null }
     }
 
-    private fun copyUriToCache(uri: Uri): File? {
+    private fun copyUriToCacheWithMd5(uri: Uri): Triple<File, String, String>? {
         return runCatching {
-            val fileName = resolveFileName(uri).let {
-                if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk"
-            }
+            val rawName = resolveFileName(uri)
+            val sanitizedName = File(rawName).name
+                .replace(Regex("[/\\\\:*?\"<>|]"), "_")
+                .ifBlank { "app_${System.currentTimeMillis()}" }
+                .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
             val dir = File(cacheDir, "apk_push").apply { mkdirs() }
-            val outFile = File(dir, fileName)
+            val uniqueFile = File(dir, "${UUID.randomUUID()}_$sanitizedName")
+            val digest = MessageDigest.getInstance("MD5")
             contentResolver.openInputStream(uri)?.use { input ->
-                outFile.outputStream().use { output ->
-                    input.copyTo(output)
+                uniqueFile.outputStream().use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        digest.update(buf, 0, read)
+                    }
                 }
             } ?: return null
-            outFile
+            val md5Hex = digest.digest().joinToString("") { "%02x".format(it) }
+            Triple(uniqueFile, md5Hex, sanitizedName)
         }.getOrNull()
     }
 

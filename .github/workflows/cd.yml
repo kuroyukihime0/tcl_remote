@@ -12,9 +12,9 @@ on:
         default: false
         type: boolean
       release_tag:
-        description: "Release tag when publishing manually (e.g. v1.0.0)"
+        description: "Release tag when publishing manually (e.g. v1.3.0, leave blank to use gradle.properties)"
         required: false
-        default: "v1.0.0"
+        default: ""
         type: string
 
 permissions:
@@ -42,14 +42,21 @@ jobs:
 
       - id: meta
         shell: bash
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           BASE_VER=$(grep -E '^app\.version=' gradle.properties | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')
-          BASE_VER="${BASE_VER:-1.1.0}"
+          BASE_VER="${BASE_VER:-1.2.1}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
             SHOULD_RELEASE="true"
-          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.publish_release }}" == "true" ]]; then
-            TAG="${{ inputs.release_tag }}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
+            TAG="${INPUT_RELEASE_TAG:-v${BASE_VER}}"
+            if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+              echo "Invalid release_tag format: ${TAG}" >&2
+              exit 1
+            fi
             SHOULD_RELEASE="true"
           else
             TAG="v${BASE_VER}-${GITHUB_RUN_NUMBER}"
@@ -81,7 +88,8 @@ jobs:
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
-          "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --install "platforms;android-37.1" "platform-tools"
+          yes | "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --install "platforms;android-37.1" "build-tools;36.1.0" "platform-tools" >/dev/null
+          yes | "${SDKMANAGER}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -227,7 +235,7 @@ jobs:
               with open("CHANGELOG.md", "r", encoding="utf-8") as f:
                   text = f.read()
           pattern = re.compile(
-              r"^##\s+\[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^##\s+\[|\Z)",
+              r"^##\s+\[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^##\s+\[|^\[[^\]]+\]:|\Z)",
               re.M | re.S
           )
           m = pattern.search(text)

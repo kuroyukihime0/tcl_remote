@@ -1,5 +1,7 @@
 package com.tcast.cmp.protocol
 
+class CloudTokenExpiredException(message: String) : Exception(message)
+
 /**
  * Persisted TCL Honghu account session credentials used for WAN remote control.
  */
@@ -118,6 +120,7 @@ data class CloudRemoteUiState(
 object CloudQrParser {
     /**
      * Parses a TCL remote bind QR URL (must contain `deviceId` and `qrtype=1`),
+     * stripping `#fragment` and decoding percent-encoded values,
      * or returns the trimmed string directly if the user enters a raw deviceId.
      */
     fun extractTvDeviceId(input: String): Result<String> {
@@ -125,18 +128,19 @@ object CloudQrParser {
         if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("请输入电视 deviceId 或远程绑定二维码链接"))
 
         if (!trimmed.contains("?") && !trimmed.contains("=")) {
-            return Result.success(trimmed)
+            return Result.success(trimmed.substringBefore("#").trim())
         }
 
-        val query = trimmed.substringAfter("?", trimmed)
+        val withoutFragment = trimmed.substringBefore("#")
+        val query = withoutFragment.substringAfter("?", withoutFragment)
         val params = query.split("&").mapNotNull { pair ->
             val idx = pair.indexOf('=')
             if (idx <= 0) null
-            else pair.substring(0, idx).trim() to pair.substring(idx + 1).trim()
+            else decodePercent(pair.substring(0, idx).trim()) to decodePercent(pair.substring(idx + 1).trim())
         }.toMap()
 
         val qrType = params["qrtype"]
-        val deviceId = params["deviceId"].orEmpty()
+        val deviceId = params["deviceId"].orEmpty().trim()
         if (qrType != null && qrType != "1") {
             return Result.failure(IllegalArgumentException("仅支持远程绑定二维码 (qrtype=1)，旧版纯局域网二维码不包含 deviceId"))
         }
@@ -144,5 +148,40 @@ object CloudQrParser {
             return Result.failure(IllegalArgumentException("二维码中未包含有效的 deviceId 参数"))
         }
         return Result.success(deviceId)
+    }
+
+    private fun decodePercent(raw: String): String {
+        if (!raw.contains('%') && !raw.contains('+')) return raw
+        val out = ByteArray(raw.length)
+        var outLen = 0
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            when {
+                ch == '+' -> {
+                    out[outLen++] = ' '.code.toByte()
+                    i++
+                }
+                ch == '%' && i + 2 < raw.length -> {
+                    val hi = raw[i + 1].digitToIntOrNull(16)
+                    val lo = raw[i + 2].digitToIntOrNull(16)
+                    if (hi != null && lo != null) {
+                        out[outLen++] = ((hi shl 4) or lo).toByte()
+                        i += 3
+                    } else {
+                        out[outLen++] = ch.code.toByte()
+                        i++
+                    }
+                }
+                else -> {
+                    val bytes = ch.toString().encodeToByteArray()
+                    for (b in bytes) {
+                        if (outLen < out.size) out[outLen++] = b
+                    }
+                    i++
+                }
+            }
+        }
+        return out.decodeToString(0, outLen)
     }
 }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,7 +94,7 @@ fun SettingsAboutScreen(
     onOpenUrl: (String) -> Unit,
     bottomPadding: Dp
 ) {
-    var selectedTab by remember { mutableStateOf(0) }
+    var selectedTab by rememberSaveable { mutableStateOf(0) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Box(
@@ -109,7 +111,9 @@ fun SettingsAboutScreen(
         }
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = bottomPadding + 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -838,32 +842,11 @@ private fun RepoAndChangelogCard(
             color = ext.textPrimary
         )
         Spacer(Modifier.height(8.dp))
-        ChangelogMiniBlock(
-            version = "v1.2.0",
-            notes = listOf(
-                "新增「远控」主标签页，完整接入 TCL 鸿鹄账号加密登录与本地凭证持久化（支持自动刷新续期与手动导入凭证）",
-                "完整实现官方广域网家庭远控双层签名协议：支持已绑定电视列表同步、远程实时截屏预览、远程关机与远程链接推流播放",
-                "支持电视远程二维码 (qrtype=1) / deviceId 绑定、解绑、家庭改名及家庭邀请码生成与加入"
-            )
-        )
-        Spacer(Modifier.height(10.dp))
-        ChangelogMiniBlock(
-            version = "v1.1.0",
-            notes = listOf(
-                "新增「设置与关于」主标签页，支持外观主题、启动自动扫描、自动回连及本机上报名称配置",
-                "支持直接从 GitHub Releases 检查更新，自动匹配当前平台安装包并展示发行说明",
-                "仓库切换为 Git Flow 工作流，CD 发布时自动提取 CHANGELOG.md 对应版本日志"
-            )
-        )
-        Spacer(Modifier.height(10.dp))
-        ChangelogMiniBlock(
-            version = "v1.0.0",
-            notes = listOf(
-                "实现 TCL 电视局域网 UDP 6537 自动发现、记忆设备自动回连与 TCP 6553 完整协议栈",
-                "提供电视遥控器、本地 Ktor APK 推送安装、电视应用管理与深色沉浸协议控制台",
-                "设计双层柔色应用图标并配置 Android / macOS / Windows / Linux 全平台 GitHub Actions CD"
-            )
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            AppBuildInfo.RECENT_CHANGELOG.forEach { (version, notes) ->
+                ChangelogMiniBlock(version = version, notes = notes)
+            }
+        }
     }
 }
 
