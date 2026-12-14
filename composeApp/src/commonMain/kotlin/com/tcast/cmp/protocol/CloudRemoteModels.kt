@@ -7,6 +7,22 @@ class CloudCaptchaCancelledException(message: String = "已取消人机安全验
 const val TCL_YIDUN_CAPTCHA_ID_CN = "3d52897607474bf787201909fb95a880"
 
 /**
+ * Normalizes a pasted China mainland phone number (stripping spaces, dashes, and optional `+86`/`86` prefix).
+ */
+fun normalizeChinaPhone(raw: String): String {
+    val trimmed = raw.trim()
+    val digits = trimmed.filter { it.isDigit() }
+    val withoutCountry = if (digits.length > 11 && digits.startsWith("86")) {
+        digits.removePrefix("86")
+    } else {
+        digits
+    }
+    return withoutCountry.take(11)
+}
+
+fun isValidChinaPhone(phone: String): Boolean = Regex("^1\\d{10}$").matches(phone)
+
+/**
  * Persisted TCL Honghu account session credentials used for WAN remote control.
  */
 data class TclAccountSession(
@@ -159,36 +175,40 @@ object CloudQrParser {
 
     private fun decodePercent(raw: String): String {
         if (!raw.contains('%') && !raw.contains('+')) return raw
-        val out = ByteArray(raw.length)
-        var outLen = 0
+        val out = mutableListOf<Byte>()
         var i = 0
         while (i < raw.length) {
             val ch = raw[i]
             when {
                 ch == '+' -> {
-                    out[outLen++] = ' '.code.toByte()
+                    out.add(' '.code.toByte())
                     i++
                 }
                 ch == '%' && i + 2 < raw.length -> {
                     val hi = raw[i + 1].digitToIntOrNull(16)
                     val lo = raw[i + 2].digitToIntOrNull(16)
                     if (hi != null && lo != null) {
-                        out[outLen++] = ((hi shl 4) or lo).toByte()
+                        out.add(((hi shl 4) or lo).toByte())
                         i += 3
                     } else {
-                        out[outLen++] = ch.code.toByte()
+                        out.add(ch.code.toByte())
                         i++
                     }
                 }
+                ch.isHighSurrogate() && i + 1 < raw.length && raw[i + 1].isLowSurrogate() -> {
+                    for (b in raw.substring(i, i + 2).encodeToByteArray()) {
+                        out.add(b)
+                    }
+                    i += 2
+                }
                 else -> {
-                    val bytes = ch.toString().encodeToByteArray()
-                    for (b in bytes) {
-                        if (outLen < out.size) out[outLen++] = b
+                    for (b in ch.toString().encodeToByteArray()) {
+                        out.add(b)
                     }
                     i++
                 }
             }
         }
-        return out.decodeToString(0, outLen)
+        return out.toByteArray().decodeToString()
     }
 }

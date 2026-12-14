@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import java.awt.Dimension
 import javax.imageio.ImageIO
 
 fun main() = application {
@@ -20,8 +21,9 @@ fun main() = application {
         onCloseRequest = ::exitApplication,
         state = windowState,
         icon = appIcon,
-        title = "TcastDeck · TCL 局域网投屏与遥控控制台"
+        title = "TcastDeck · TCL 局域网与云端遥控控制台"
     ) {
+        window.minimumSize = Dimension(680, 560)
         App()
     }
 }

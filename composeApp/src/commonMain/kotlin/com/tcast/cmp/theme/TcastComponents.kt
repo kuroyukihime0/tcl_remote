@@ -1,5 +1,6 @@
 package com.tcast.cmp.theme
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -16,12 +17,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -41,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -177,11 +182,20 @@ fun DeviceCenterPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     isDarkSurface: Boolean = false,
+    selected: Boolean = false,
     maxWidth: Dp = 152.dp
 ) {
     val ext = TcastThemeTokens.colors
-    val bgColor = if (isDarkSurface) ext.terminalSurface else ext.cardSurface
-    val borderColor = if (isDarkSurface) ext.terminalBorder else ext.cardBorder
+    val bgColor = when {
+        selected -> tint.copy(alpha = ext.accentBadgeAlpha)
+        isDarkSurface -> ext.terminalSurface
+        else -> ext.cardSurface
+    }
+    val borderColor = when {
+        selected -> tint.copy(alpha = 0.55f)
+        isDarkSurface -> ext.terminalBorder
+        else -> ext.cardBorder
+    }
     val textColor = if (isDarkSurface) Color(0xFFE2E8F0) else ext.textPrimary
 
     Surface(
@@ -273,6 +287,7 @@ fun DsmgrSegmentedControl(
     val ext = TcastThemeTokens.colors
     Row(
         modifier = modifier
+            .selectableGroup()
             .clip(CircleShape)
             .background(ext.subtleSurface)
             .border(1.dp, ext.cardBorder, CircleShape)
@@ -290,7 +305,11 @@ fun DsmgrSegmentedControl(
                         if (selected) Modifier.border(1.dp, ext.cardBorder, CircleShape)
                         else Modifier
                     )
-                    .clickable { onSelect(index) }
+                    .selectable(
+                        selected = selected,
+                        role = Role.Tab,
+                        onClick = { onSelect(index) }
+                    )
                     .padding(vertical = 8.dp, horizontal = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -319,9 +338,14 @@ fun FloatingBottomDock(
     items: List<NavTabItem>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isDarkSurface: Boolean = false
 ) {
     val ext = TcastThemeTokens.colors
+    val surfaceBg = if (isDarkSurface) ext.terminalSurface else ext.dockSurface
+    val surfaceBorder = if (isDarkSurface) ext.terminalBorder else ext.cardBorder
+    val unselectedTint = if (isDarkSurface) Color(0xFF94A3B8) else ext.textSecondary
+    val badgeAlpha = if (isDarkSurface) 0.22f else ext.accentBadgeAlpha
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -331,31 +355,40 @@ fun FloatingBottomDock(
     ) {
         Surface(
             shape = CircleShape,
-            color = ext.dockSurface,
-            border = BorderStroke(1.dp, ext.cardBorder),
-            shadowElevation = if (ext.isDark) 0.dp else 4.dp
+            color = surfaceBg,
+            border = BorderStroke(1.dp, surfaceBorder),
+            shadowElevation = if (ext.isDark || isDarkSurface) 0.dp else 4.dp
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .selectableGroup()
+                    .animateContentSize()
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 items.forEachIndexed { idx, item ->
                     val selected = idx == selectedIndex
-                    val accent = item.accentColor()
+                    val rawAccent = item.accentColor()
+                    val accent = if (isDarkSurface && !ext.isDark) Color(0xFF38BDF8) else rawAccent
                     Row(
                         modifier = Modifier
+                            .heightIn(min = 42.dp)
                             .clip(CircleShape)
-                            .background(if (selected) accent.copy(alpha = ext.accentBadgeAlpha) else Color.Transparent)
-                            .clickable { onSelect(idx) }
-                            .padding(horizontal = if (selected) 12.dp else 10.dp, vertical = 9.dp),
+                            .background(if (selected) accent.copy(alpha = badgeAlpha) else Color.Transparent)
+                            .selectable(
+                                selected = selected,
+                                role = Role.Tab,
+                                onClick = { onSelect(idx) }
+                            )
+                            .padding(horizontal = if (selected) 13.dp else 11.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
                             imageVector = item.icon,
                             contentDescription = item.label,
-                            tint = if (selected) accent else ext.textSecondary,
+                            tint = if (selected) accent else unselectedTint,
                             modifier = Modifier.size(20.dp)
                         )
                         if (selected) {
@@ -413,7 +446,7 @@ fun DesktopRail(
                         color = ext.textPrimary
                     )
                     Text(
-                        text = "TCL LAN Control",
+                        text = "TCL LAN & Cloud Control",
                         fontSize = 11.sp,
                         color = ext.textSecondary
                     )

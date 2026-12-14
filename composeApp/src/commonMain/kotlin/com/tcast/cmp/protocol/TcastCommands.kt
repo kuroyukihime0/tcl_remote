@@ -20,20 +20,23 @@ object TcastCommands {
     private const val RECENT_INTENT =
         """{"intentParamsMap":{"com.tcl.cyberui":{"0":{"action":"com.tcl.cyberui.RECENTS","category":null,"component":{"cls":null,"pkg":"com.tcl.cyberui"},"extraList":null,"flagList":null,"launchType":1}}}}"""
 
+    private fun sanitizeField(value: String): String =
+        value.replace(">>", " ").replace("\r", " ").replace("\n", " ")
+
     fun keyCode(key: RemoteKey): String = "149>>${key.keyCode}"
 
-    fun textInput(text: String): String = "155>>$text"
+    fun textInput(text: String): String = "155>>${sanitizeField(text)}"
 
     /**
      * Matches TcastConnectionHandler: PromptPhoneConnectedCommand("", deviceName) -> "160>>>>$deviceName"
      */
-    fun promptPhoneConnected(deviceName: String): String = "160>>>>$deviceName"
+    fun promptPhoneConnected(deviceName: String): String = "160>>>>${sanitizeField(deviceName)}"
 
     fun queryTvApps(): String = "223>>GET"
 
-    fun openTvApp(packageName: String): String = "223>>OPEN>>$packageName"
+    fun openTvApp(packageName: String): String = "223>>OPEN>>${sanitizeField(packageName)}"
 
-    fun uninstallTvApp(packageName: String): String = "223>>UNINSTALL>>$packageName"
+    fun uninstallTvApp(packageName: String): String = "223>>UNINSTALL>>${sanitizeField(packageName)}"
 
     /**
      * Matches ApkPushViewModel.pushApkToTV:
@@ -48,7 +51,7 @@ object TcastCommands {
         md5: String
     ): String {
         val numericSize = formatApkNumericSize(sizeBytes)
-        return "223>>INSTALL>>$packageName>>$appName>>$localUrl>>2>>0>>$numericSize>>>>$md5"
+        return "223>>INSTALL>>${sanitizeField(packageName)}>>${sanitizeField(appName)}>>${sanitizeField(localUrl)}>>2>>0>>$numericSize>>>>${sanitizeField(md5)}"
     }
 
     private fun formatApkNumericSize(bytes: Long): String {

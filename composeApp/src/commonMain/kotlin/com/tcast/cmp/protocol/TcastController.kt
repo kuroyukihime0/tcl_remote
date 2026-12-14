@@ -13,12 +13,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -50,6 +52,7 @@ data class TcastUiState(
 )
 
 private data class QueuedCommand(
+    val generation: Long,
     val rawCommand: String,
     val label: String,
     val forcePlaintext: Boolean = false
@@ -70,32 +73,43 @@ class TcastController {
     @Volatile
     private var tcpSession: TcpSession? = null
     private var connectJob: Job? = null
+    @Volatile
     private var heartbeatJob: Job? = null
     private var tvAppsTimeoutJob: Job? = null
     private var snapshotJob: Job? = null
+    private var familyRefreshJob: Job? = null
+    private var smsSendJob: Job? = null
     private var smsCooldownJob: Job? = null
+    private val apkPushTimeoutJobs = mutableMapOf<String, Job>()
 
     private var logCounter = 0L
-    private var toastCounter = 0L
+    private val toastSeq = MutableStateFlow(0L)
+    private val connectionGen = MutableStateFlow(0L)
+    private val discoveryGen = MutableStateFlow(0L)
+    private val smsSendSeq = MutableStateFlow(0L)
     @Volatile
     private var negotiatedCryptoMode: CryptoMode = CryptoMode.Plain
     @Volatile
     private var pendingHandshake: CompletableDeferred<TcastCommands.ParsedResponse.Handshake>? = null
     private val apkHttpServer: ApkHttpServer = PlatformBridge.createApkHttpServer()
 
-    // Thread-safe locks & channels
+    // Thread-safe locks & bounded channels
     private val connectMutex = Mutex()
     private val offlineJobsMutex = Mutex()
     private val offlineRemoveJobs = mutableMapOf<String, Job>()
-    private val commandChannel = Channel<QueuedCommand>(Channel.UNLIMITED)
-    private val logChannel = Channel<PendingLog>(Channel.UNLIMITED)
+    private val commandChannel = Channel<QueuedCommand>(capacity = 128, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val logChannel = Channel<PendingLog>(capacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-    // Cloud auth & lifecycle guards
-    private val tokenRefreshMutex = Mutex()
-    private val cloudJobsMutex = Mutex()
-    private val activeCloudJobs = mutableSetOf<Job>()
+    // Cloud auth & session-scoped job lifecycle
+    private val cloudAuthMutex = Mutex()
+    @Volatile
+    private var cloudSessionJob: Job = SupervisorJob(scope.coroutineContext[Job])
     @Volatile
     private var cloudSessionEpoch: Long = 0L
+    @Volatile
+    private var lastFailedRefreshToken: String? = null
+    @Volatile
+    private var lastFailedRefreshAtMs: Long = 0L
 
     // Auto-reconnect guard state
     @Volatile
@@ -166,17 +180,30 @@ class TcastController {
         scope.launch {
             for (cmd in commandChannel) {
                 val session = tcpSession
-                if (session == null || _uiState.value.connectionState !is ConnectionState.Connected) {
+                if (session == null ||
+                    cmd.generation != connectionGen.value ||
+                    _uiState.value.connectionState !is ConnectionState.Connected
+                ) {
                     continue
                 }
                 val payloadBytes = cmd.rawCommand.encodeToByteArray().size
-                if (payloadBytes > TcastFraming.MAX_PAYLOAD_SIZE) {
-                    appendLog(LogDirection.ERR, "${cmd.label} 超出协议帧上限", "$payloadBytes > ${TcastFraming.MAX_PAYLOAD_SIZE} bytes")
+                val useEncrypt = !cmd.forcePlaintext && negotiatedCryptoMode == CryptoMode.LegacyAes
+                val effectiveMaxPlain = if (useEncrypt) {
+                    TcastFraming.MAX_PAYLOAD_SIZE - 16
+                } else {
+                    TcastFraming.MAX_PAYLOAD_SIZE
+                }
+                if (payloadBytes > effectiveMaxPlain) {
+                    appendLog(LogDirection.ERR, "${cmd.label} 超出协议帧上限", "$payloadBytes > $effectiveMaxPlain bytes")
                     emitToast("指令内容过长，超出协议帧上限")
                     continue
                 }
-                val useEncrypt = !cmd.forcePlaintext && negotiatedCryptoMode == CryptoMode.LegacyAes
-                appendLog(LogDirection.TX, cmd.label, cmd.rawCommand)
+                val logRaw = if (cmd.rawCommand.startsWith("155>>")) {
+                    "155>>[已脱敏，长度 ${cmd.rawCommand.length - 5} 字符]"
+                } else {
+                    cmd.rawCommand
+                }
+                appendLog(LogDirection.TX, cmd.label, logRaw)
                 val result = session.sendCommand(cmd.rawCommand, encrypt = useEncrypt)
                 result.onFailure { err ->
                     val msg = err.message ?: "发送失败"
@@ -188,8 +215,14 @@ class TcastController {
         }
     }
 
+    private fun drainPendingCommands() {
+        while (commandChannel.tryReceive().isSuccess) {
+            // discard queued commands belonging to prior connection
+        }
+    }
+
     private fun emitToast(message: String) {
-        val nextId = ++toastCounter
+        val nextId = toastSeq.updateAndGet { it + 1L }
         _uiState.update { it.copy(toastEvent = ToastEvent(nextId, message)) }
     }
 
@@ -214,6 +247,7 @@ class TcastController {
 
     fun startDiscovery(autoStarted: Boolean = false) {
         stopDiscovery(silent = true)
+        val myGen = discoveryGen.updateAndGet { it + 1L }
         refreshNetworkInfo()
         val info = _uiState.value.networkInfo
         _uiState.update { it.copy(isScanning = true) }
@@ -225,6 +259,7 @@ class TcastController {
         discoverySession = PlatformBridge.startUdpDiscovery(
             networkInfo = info,
             onDeviceFound = { device ->
+                if (discoveryGen.value != myGen) return@startUdpDiscovery
                 scope.launch {
                     offlineJobsMutex.withLock {
                         offlineRemoveJobs.remove(device.ip)?.cancel()
@@ -233,8 +268,9 @@ class TcastController {
                 var isNew = false
                 _uiState.update { state ->
                     val existing = state.devices.associateBy { it.ip }.toMutableMap()
-                    isNew = !existing.containsKey(device.ip)
-                    existing[device.ip] = device
+                    val prev = existing[device.ip]
+                    isNew = prev == null
+                    existing[device.ip] = if (prev?.isManual == true) device.copy(isManual = true) else device
                     state.copy(devices = existing.values.sortedWith(compareBy<TcastDevice> { it.name }.thenBy { it.ip }))
                 }
                 if (isNew) {
@@ -247,12 +283,14 @@ class TcastController {
                 maybeAutoConnect(device)
             },
             onDeviceOffline = { offlineIp ->
-                if (offlineIp.isBlank()) return@startUdpDiscovery
+                if (offlineIp.isBlank() || discoveryGen.value != myGen) return@startUdpDiscovery
                 scope.launch {
                     offlineJobsMutex.withLock {
+                        if (discoveryGen.value != myGen) return@withLock
                         offlineRemoveJobs.remove(offlineIp)?.cancel()
                         offlineRemoveJobs[offlineIp] = scope.launch {
                             delay(5_000L)
+                            if (discoveryGen.value != myGen) return@launch
                             offlineJobsMutex.withLock { offlineRemoveJobs.remove(offlineIp) }
                             _uiState.update { state ->
                                 val remaining = state.devices.filterNot { it.ip == offlineIp && !it.isManual }
@@ -265,17 +303,25 @@ class TcastController {
             },
             onLog = { msg ->
                 appendLog(LogDirection.SYS, msg)
+            },
+            onStopped = {
+                if (discoveryGen.value == myGen && _uiState.value.isScanning) {
+                    _uiState.update { it.copy(isScanning = false) }
+                }
             }
         )
     }
 
     fun stopDiscovery(silent: Boolean = false) {
+        val prevGen = discoveryGen.updateAndGet { it + 1L }
         discoverySession?.stop()
         discoverySession = null
         scope.launch {
             offlineJobsMutex.withLock {
-                offlineRemoveJobs.values.forEach { it.cancel() }
-                offlineRemoveJobs.clear()
+                if (discoveryGen.value == prevGen) {
+                    offlineRemoveJobs.values.forEach { it.cancel() }
+                    offlineRemoveJobs.clear()
+                }
             }
         }
         if (_uiState.value.isScanning) {
@@ -370,9 +416,11 @@ class TcastController {
             userDisconnectedThisSession = false
             autoReconnectFailures = 0
         }
+        val myGen = connectionGen.updateAndGet { it + 1L }
         connectJob?.cancel()
-        connectJob = scope.launch {
+        val job = scope.launch {
             connectMutex.withLock {
+                if (myGen != connectionGen.value) return@withLock
                 var establishedSession: TcpSession? = null
                 try {
                     disconnectInternal(silent = true, byUser = false)
@@ -389,38 +437,50 @@ class TcastController {
                     val handshakeWaiter = CompletableDeferred<TcastCommands.ParsedResponse.Handshake>()
                     pendingHandshake = handshakeWaiter
 
-                    // Capture session ref in a box so stale onDisconnected callbacks never kill newer sessions
-                    val sessionRefBox = arrayOfNulls<TcpSession>(1)
                     val result = PlatformBridge.connectTcp(
                         ip = device.ip,
                         port = TcastFraming.TCP_CONTROL_PORT,
                         onMessage = { raw ->
-                            if (tcpSession === sessionRefBox[0] || pendingHandshake === handshakeWaiter) {
-                                handleIncomingMessage(device, raw)
+                            if (myGen == connectionGen.value) {
+                                handleIncomingMessage(device, myGen, raw)
                             }
                         },
                         onDisconnected = { reason ->
-                            val mySession = sessionRefBox[0]
-                            if (mySession != null && tcpSession !== mySession) return@connectTcp
-                            pendingHandshake?.cancel()
-                            pendingHandshake = null
-                            heartbeatJob?.cancel()
-                            heartbeatJob = null
-                            tcpSession = null
-                            _uiState.update { it.copy(connectionState = ConnectionState.Disconnected) }
-                            emitToast("设备连接已断开：$reason")
-                            appendLog(LogDirection.ERR, "TCP 连接已断开", reason)
+                            // Complete handshake exceptionally instead of cancel so autoReconnectFailures updates
+                            if (!handshakeWaiter.isCompleted) {
+                                handshakeWaiter.completeExceptionally(IllegalStateException(reason))
+                            }
+                            scope.launch {
+                                connectMutex.withLock {
+                                    if (myGen != connectionGen.value) return@withLock
+                                    pendingHandshake = null
+                                    heartbeatJob?.cancel()
+                                    heartbeatJob = null
+                                    tvAppsTimeoutJob?.cancel()
+                                    tvAppsTimeoutJob = null
+                                    tcpSession = null
+                                    drainPendingCommands()
+                                    _uiState.update {
+                                        it.copy(
+                                            connectionState = ConnectionState.Disconnected,
+                                            tvApps = emptyList(),
+                                            isLoadingTvApps = false
+                                        )
+                                    }
+                                    emitToast("设备连接已断开：$reason")
+                                    appendLog(LogDirection.ERR, "TCP 连接已断开", reason)
+                                }
+                            }
                         },
                         onLog = { msg -> appendLog(LogDirection.SYS, msg) }
                     )
 
-                    if (!isActive) {
+                    if (!isActive || myGen != connectionGen.value) {
                         result.getOrNull()?.close()
                         return@withLock
                     }
 
                     result.onSuccess { session ->
-                        sessionRefBox[0] = session
                         establishedSession = session
                         tcpSession = session
                         appendLog(LogDirection.TX, "发送 159 协议握手包", TcastFraming.HANDSHAKE_COMMAND)
@@ -432,8 +492,21 @@ class TcastController {
                             return@onSuccess
                         }
 
-                        val handshake = withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
-                            handshakeWaiter.await()
+                        val handshake = try {
+                            withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
+                                handshakeWaiter.await()
+                            }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            failConnect(
+                                session = session,
+                                device = device,
+                                err = e.message ?: "握手期间电视断开连接",
+                                isAuto = isAuto,
+                                logTitle = "159 握手中断"
+                            )
+                            establishedSession = null
+                            return@onSuccess
                         }
                         pendingHandshake = null
 
@@ -479,7 +552,7 @@ class TcastController {
                             label = "通知电视手机已连接 ($phoneName)"
                         )
 
-                        startHeartbeatLoop(session)
+                        startHeartbeatLoop(session, myGen)
                     }.onFailure { err ->
                         pendingHandshake = null
                         val msg = err.message ?: "无法连接到 ${device.ip}:${TcastFraming.TCP_CONTROL_PORT}"
@@ -500,13 +573,13 @@ class TcastController {
                     pendingHandshake?.cancel()
                     pendingHandshake = null
                     throw ce
-                } finally {
-                    if (isAuto) {
-                        isAutoConnectInFlight = false
-                    }
                 }
             }
         }
+        if (isAuto) {
+            job.invokeOnCompletion { isAutoConnectInFlight = false }
+        }
+        connectJob = job
     }
 
     private fun failConnect(
@@ -530,9 +603,12 @@ class TcastController {
     }
 
     fun disconnect() {
+        userDisconnectedThisSession = true
+        val myGen = connectionGen.updateAndGet { it + 1L }
         connectJob?.cancel()
-        scope.launch {
+        connectJob = scope.launch {
             connectMutex.withLock {
+                if (myGen != connectionGen.value) return@withLock
                 disconnectInternal(silent = false, byUser = true)
             }
         }
@@ -546,24 +622,33 @@ class TcastController {
         pendingHandshake = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        tvAppsTimeoutJob?.cancel()
+        tvAppsTimeoutJob = null
         val old = tcpSession
         tcpSession = null
         old?.close()
+        drainPendingCommands()
         negotiatedCryptoMode = CryptoMode.Plain
-        _uiState.update { it.copy(connectionState = ConnectionState.Disconnected) }
+        _uiState.update {
+            it.copy(
+                connectionState = ConnectionState.Disconnected,
+                tvApps = emptyList(),
+                isLoadingTvApps = false
+            )
+        }
         if (!silent) {
             emitToast("已断开设备连接")
             appendLog(LogDirection.SYS, "主动断开 TCP 连接（本次会话暂停自动回连）")
         }
     }
 
-    private fun startHeartbeatLoop(session: TcpSession) {
+    private fun startHeartbeatLoop(session: TcpSession, generation: Long) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             var consecutiveFailures = 0
-            while (isActive && tcpSession === session) {
+            while (isActive && tcpSession === session && generation == connectionGen.value) {
                 delay(HEARTBEAT_INTERVAL_MS)
-                if (tcpSession !== session) break
+                if (tcpSession !== session || generation != connectionGen.value) break
                 val useEncrypt = negotiatedCryptoMode == CryptoMode.LegacyAes
                 val res = session.sendCommand(TcastFraming.HEARTBEAT_COMMAND, encrypt = useEncrypt)
                 if (res.isSuccess) {
@@ -572,11 +657,22 @@ class TcastController {
                 } else {
                     consecutiveFailures++
                     appendLog(LogDirection.ERR, "心跳保活失败 ($consecutiveFailures)", res.exceptionOrNull()?.message.orEmpty())
-                    if (consecutiveFailures >= 2 && tcpSession === session) {
-                        tcpSession = null
-                        session.close()
-                        _uiState.update { it.copy(connectionState = ConnectionState.Disconnected) }
-                        emitToast("电视心跳超时，连接已断开")
+                    if (consecutiveFailures >= 2 && tcpSession === session && generation == connectionGen.value) {
+                        connectMutex.withLock {
+                            if (tcpSession === session && generation == connectionGen.value) {
+                                tcpSession = null
+                                session.close()
+                                drainPendingCommands()
+                                _uiState.update {
+                                    it.copy(
+                                        connectionState = ConnectionState.Disconnected,
+                                        tvApps = emptyList(),
+                                        isLoadingTvApps = false
+                                    )
+                                }
+                                emitToast("电视心跳超时，连接已断开")
+                            }
+                        }
                         break
                     }
                 }
@@ -584,16 +680,18 @@ class TcastController {
         }
     }
 
-    private fun handleIncomingMessage(device: TcastDevice, raw: String) {
+    private fun handleIncomingMessage(device: TcastDevice, generation: Long, raw: String) {
+        if (generation != connectionGen.value) return
         appendLog(LogDirection.RX, "收到电视响应", raw)
         when (val parsed = TcastCommands.parseResponse(raw)) {
             is TcastCommands.ParsedResponse.Handshake -> {
+                val activeSession = tcpSession ?: return
                 negotiatedCryptoMode = parsed.cryptoMode
-                tcpSession?.setCryptoMode(parsed.cryptoMode)
+                activeSession.setCryptoMode(parsed.cryptoMode)
                 val waiter = pendingHandshake
                 if (waiter != null && !waiter.isCompleted) {
                     waiter.complete(parsed)
-                } else {
+                } else if (_uiState.value.connectionState is ConnectionState.Connected) {
                     _uiState.update {
                         it.copy(
                             connectionState = ConnectionState.Connected(
@@ -609,16 +707,23 @@ class TcastController {
             is TcastCommands.ParsedResponse.AppList -> {
                 tvAppsTimeoutJob?.cancel()
                 _uiState.update {
-                    it.copy(tvApps = parsed.apps, isLoadingTvApps = false)
+                    it.copy(tvApps = parsed.apps.distinctBy { app -> app.packageName }, isLoadingTvApps = false)
                 }
                 appendLog(LogDirection.SYS, "更新电视已装应用列表", "共 ${parsed.apps.size} 个应用")
             }
             is TcastCommands.ParsedResponse.AppProgress -> {
+                val hasMd5 = parsed.md5.isNotBlank()
                 _uiState.update { state ->
                     val updated = state.localApks.map { item ->
-                        val matchByMd5 = parsed.md5.isNotBlank() && item.md5.equals(parsed.md5, ignoreCase = true)
-                        val matchByPkg = parsed.pkgName.isNotBlank() && item.packageName.equals(parsed.pkgName, ignoreCase = true)
-                        if (matchByMd5 || matchByPkg) {
+                        val matched = if (hasMd5) {
+                            item.md5.equals(parsed.md5, ignoreCase = true)
+                        } else {
+                            parsed.pkgName.isNotBlank() && item.packageName.equals(parsed.pkgName, ignoreCase = true)
+                        }
+                        if (matched) {
+                            if (parsed.status == ApkPushStatus.Installed || parsed.status == ApkPushStatus.Failed) {
+                                apkPushTimeoutJobs.remove(item.id)?.cancel()
+                            }
                             item.copy(status = parsed.status, progress = parsed.progress)
                         } else {
                             item
@@ -653,9 +758,10 @@ class TcastController {
                 appendLog(if (parsed.success) LogDirection.SYS else LogDirection.ERR, msg)
             }
             is TcastCommands.ParsedResponse.ShotPicResult -> {
-                if (parsed.code == 0 && (parsed.imageUrl.startsWith("http://") || parsed.imageUrl.startsWith("https://"))) {
+                if (parsed.code == 0 && isAllowedLanSnapshotUrl(parsed.imageUrl, device.ip)) {
                     scope.launch {
                         val img = PlatformBridge.cloudDownloadBytes(parsed.imageUrl)
+                        if (generation != connectionGen.value) return@launch
                         img.onSuccess { bytes ->
                             val timeText = PlatformBridge.formatClockTime(PlatformBridge.currentTimeMillis())
                             _uiState.update {
@@ -672,6 +778,9 @@ class TcastController {
                             emitToast("局域网截屏下载失败：${err.message ?: "网络异常"}")
                         }
                     }
+                } else if (parsed.code == 0) {
+                    emitToast("截屏地址无效或非当前局域网电视来源")
+                    appendLog(LogDirection.ERR, "拒绝非局域网截屏地址", stripUrlQuery(parsed.imageUrl))
                 } else {
                     val reason = when (parsed.code) {
                         1 -> "当前画面受版权保护无法截屏"
@@ -689,6 +798,17 @@ class TcastController {
             }
             is TcastCommands.ParsedResponse.Unhandled -> Unit
         }
+    }
+
+    private fun isAllowedLanSnapshotUrl(url: String, tvIp: String): Boolean {
+        val clean = url.trim()
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) return false
+        val afterScheme = clean.substringAfter("://").substringBefore("/").substringBefore("?").substringBefore("#")
+        val host = afterScheme.substringAfterLast("@").substringBefore(":").lowercase()
+        if (host.isBlank()) return false
+        if (host == tvIp.lowercase()) return true
+        return host.startsWith("192.168.") || host.startsWith("10.") ||
+            Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\.").containsMatchIn(host)
     }
 
     fun sendRemoteKey(key: RemoteKey) {
@@ -745,6 +865,13 @@ class TcastController {
         }
     }
 
+    fun removeLocalApk(itemId: String) {
+        apkPushTimeoutJobs.remove(itemId)?.cancel()
+        _uiState.update { state ->
+            state.copy(localApks = state.localApks.filterNot { it.id == itemId })
+        }
+    }
+
     fun pushLocalApk(item: LocalApkItem) {
         if (_uiState.value.connectionState !is ConnectionState.Connected) {
             emitToast("请先在设备中心连接一台 TCL 电视")
@@ -782,6 +909,27 @@ class TcastController {
                     md5 = item.md5
                 )
                 sendRawCommand(cmd, label = "推送本地 APK ${item.appName}")
+                // Watchdog so a non-responsive TV never leaves the push button permanently disabled
+                apkPushTimeoutJobs.remove(item.id)?.cancel()
+                apkPushTimeoutJobs[item.id] = scope.launch {
+                    delay(90_000L)
+                    _uiState.update { state ->
+                        val current = state.localApks.firstOrNull { it.id == item.id }
+                        if (current != null &&
+                            (current.status == ApkPushStatus.Downloading || current.status == ApkPushStatus.Installing) &&
+                            current.progress == 0
+                        ) {
+                            state.copy(
+                                localApks = state.localApks.map {
+                                    if (it.id == item.id) it.copy(status = ApkPushStatus.Failed) else it
+                                }
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                    apkPushTimeoutJobs.remove(item.id)
+                }
             } catch (e: Exception) {
                 val msg = e.message ?: "本地 APK HTTP 服务启动失败"
                 _uiState.update { state ->
@@ -799,13 +947,21 @@ class TcastController {
 
     fun sendRawCommand(rawCommand: String, label: String = "发送原始指令"): Boolean {
         val session = tcpSession
+        val gen = connectionGen.value
         if (session == null || _uiState.value.connectionState !is ConnectionState.Connected) {
             emitToast("当前未连接电视设备")
             appendLog(LogDirection.ERR, "$label 失败", "未建立 TCP 连接")
             return false
         }
         val forcePlain = rawCommand.startsWith("159>>")
-        commandChannel.trySend(QueuedCommand(rawCommand = rawCommand, label = label, forcePlaintext = forcePlain))
+        commandChannel.trySend(
+            QueuedCommand(
+                generation = gen,
+                rawCommand = rawCommand,
+                label = label,
+                forcePlaintext = forcePlain
+            )
+        )
         return true
     }
 
@@ -850,9 +1006,8 @@ class TcastController {
         _uiState.value.settings.customDeviceName.trim().ifBlank { PlatformBridge.getDeviceName() }
 
     private fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_uiState.value.settings)
-        PlatformBridge.saveAppSettings(updated)
-        _uiState.update { it.copy(settings = updated) }
+        val latest = _uiState.updateAndGet { it.copy(settings = transform(it.settings)) }
+        PlatformBridge.saveAppSettings(latest.settings)
     }
 
     fun checkForUpdates() {
@@ -923,108 +1078,145 @@ class TcastController {
     // TCL Cloud Account & WAN Remote Control Actions
     // -------------------------------------------------------------------------
 
-    private fun launchCloudJob(block: suspend CoroutineScope.() -> Unit): Job {
-        lateinit var job: Job
-        job = scope.launch {
-            try {
-                block()
-            } finally {
-                cloudJobsMutex.withLock { activeCloudJobs.remove(job) }
+    private fun launchCloudJob(block: suspend CoroutineScope.() -> Unit): Job =
+        scope.launch(cloudSessionJob) { block() }
+
+    private fun tryClaimCloudOperation(): Boolean {
+        var claimed = false
+        _uiState.update { state ->
+            if (state.cloud.isOperating) {
+                claimed = false
+                state
+            } else {
+                claimed = true
+                state.copy(cloud = state.cloud.copy(isOperating = true, lastError = null))
             }
         }
-        scope.launch {
-            cloudJobsMutex.withLock { activeCloudJobs.add(job) }
+        return claimed
+    }
+
+    private fun tryClaimCloudLogin(): Boolean {
+        var claimed = false
+        _uiState.update { state ->
+            if (state.cloud.isLoggingIn) {
+                claimed = false
+                state
+            } else {
+                claimed = true
+                state.copy(cloud = state.cloud.copy(isLoggingIn = true, loginError = null))
+            }
         }
-        return job
+        return claimed
+    }
+
+    fun clearCloudLoginError() {
+        if (_uiState.value.cloud.loginError != null) {
+            _uiState.update { it.copy(cloud = it.cloud.copy(loginError = null)) }
+        }
+    }
+
+    fun cancelSmsCaptchaWait() {
+        if (!_uiState.value.cloud.isSendingSmsCode) return
+        smsSendSeq.update { it + 1L }
+        smsSendJob?.cancel()
+        smsSendJob = null
+        _uiState.update {
+            it.copy(
+                cloud = it.cloud.copy(
+                    isSendingSmsCode = false,
+                    smsStatusHint = null
+                )
+            )
+        }
+        emitToast("已取消易盾人机安全验证")
+        appendLog(LogDirection.SYS, "用户主动取消易盾验证等待")
     }
 
     fun cloudSendSmsVerifyCode(phone: String) {
-        val currentCloud = _uiState.value.cloud
-        if (currentCloud.isSendingSmsCode || currentCloud.smsCooldownSeconds > 0 || currentCloud.isLoggingIn) return
-        val cleanPhone = phone.filter { it.isDigit() }
-        if (!Regex("^1\\d{10}$").matches(cleanPhone)) {
+        val cleanPhone = normalizeChinaPhone(phone)
+        if (!isValidChinaPhone(cleanPhone)) {
             _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入有效的 11 位中国大陆手机号")) }
             return
         }
-        val epoch = cloudSessionEpoch
         val waitingHint = if (PlatformBridge.isDesktop) {
             "已在系统浏览器打开网易易盾人机验证，请完成滑块后自动发送短信..."
         } else {
             "正在启动网易易盾安全滑块验证..."
         }
-        _uiState.update {
-            it.copy(
-                cloud = it.cloud.copy(
-                    isSendingSmsCode = true,
-                    loginError = null,
-                    smsStatusHint = waitingHint
+        var claimed = false
+        _uiState.update { state ->
+            val c = state.cloud
+            if (c.isSendingSmsCode || c.smsCooldownSeconds > 0 || c.isLoggingIn) {
+                claimed = false
+                state
+            } else {
+                claimed = true
+                state.copy(
+                    cloud = c.copy(
+                        isSendingSmsCode = true,
+                        loginError = null,
+                        smsStatusHint = waitingHint
+                    )
                 )
-            )
+            }
         }
-        appendLog(LogDirection.SYS, "请求发送 TCL 短信验证码", "phone=${maskPhone(cleanPhone)}")
-        launchCloudJob {
-            val captchaRes = PlatformBridge.requestYiDunCaptcha(TCL_YIDUN_CAPTCHA_ID_CN)
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            val validateToken = captchaRes.getOrElse { err ->
-                if (err is CloudCaptchaCancelledException) {
-                    _uiState.update {
-                        it.copy(
-                            cloud = it.cloud.copy(
-                                isSendingSmsCode = false,
-                                smsStatusHint = null
-                            )
-                        )
-                    }
-                    emitToast("已取消人机安全验证")
-                    appendLog(LogDirection.SYS, "用户取消了易盾人机验证")
-                } else {
-                    val msg = err.message ?: "易盾安全验证失败"
-                    _uiState.update {
-                        it.copy(
-                            cloud = it.cloud.copy(
-                                isSendingSmsCode = false,
-                                smsStatusHint = null,
-                                loginError = msg
-                            )
-                        )
-                    }
-                    emitToast(msg)
-                    appendLog(LogDirection.ERR, "易盾人机验证失败", msg)
-                }
-                return@launchCloudJob
-            }
+        if (!claimed) return
 
-            _uiState.update {
-                it.copy(cloud = it.cloud.copy(smsStatusHint = "人机验证通过，正在发送短信验证码..."))
-            }
-            val sendRes = PlatformBridge.cloudSendSmsVerifyCode(cleanPhone, validateToken)
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            sendRes.onSuccess {
-                _uiState.update {
-                    it.copy(
-                        cloud = it.cloud.copy(
-                            isSendingSmsCode = false,
-                            loginError = null,
-                            smsStatusHint = "短信验证码已发送至 ${maskPhone(cleanPhone)}，请注意查收"
-                        )
-                    )
+        val epoch = cloudSessionEpoch
+        val mySeq = smsSendSeq.updateAndGet { it + 1L }
+        appendLog(LogDirection.SYS, "请求发送 TCL 短信验证码", "phone=${maskPhone(cleanPhone)}")
+        smsSendJob?.cancel()
+        smsSendJob = scope.launch {
+            try {
+                val captchaRes = PlatformBridge.requestYiDunCaptcha(TCL_YIDUN_CAPTCHA_ID_CN)
+                if (epoch != cloudSessionEpoch || smsSendSeq.value != mySeq) return@launch
+                val validateToken = captchaRes.getOrElse { err ->
+                    if (err is CloudCaptchaCancelledException) {
+                        _uiState.update {
+                            it.copy(cloud = it.cloud.copy(smsStatusHint = null))
+                        }
+                        emitToast("已取消人机安全验证")
+                        appendLog(LogDirection.SYS, "用户取消了易盾人机验证")
+                    } else {
+                        val msg = err.message ?: "易盾安全验证失败"
+                        _uiState.update {
+                            it.copy(cloud = it.cloud.copy(smsStatusHint = null, loginError = msg))
+                        }
+                        emitToast(msg)
+                        appendLog(LogDirection.ERR, "易盾人机验证失败", msg)
+                    }
+                    return@launch
                 }
-                emitToast("短信验证码已发送")
-                appendLog(LogDirection.RX, "TCL 短信验证码发送成功", "phone=${maskPhone(cleanPhone)}")
-                startSmsCooldown(epoch)
-            }.onFailure { err ->
-                val msg = err.message ?: "发送短信验证码失败"
+
                 _uiState.update {
-                    it.copy(
-                        cloud = it.cloud.copy(
-                            isSendingSmsCode = false,
-                            smsStatusHint = null,
-                            loginError = msg
-                        )
-                    )
+                    it.copy(cloud = it.cloud.copy(smsStatusHint = "人机验证通过，正在发送短信验证码..."))
                 }
-                emitToast("发送失败：$msg")
-                appendLog(LogDirection.ERR, "TCL 短信验证码发送失败", msg)
+                val sendRes = PlatformBridge.cloudSendSmsVerifyCode(cleanPhone, validateToken)
+                if (epoch != cloudSessionEpoch || smsSendSeq.value != mySeq) return@launch
+                sendRes.onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            cloud = it.cloud.copy(
+                                loginError = null,
+                                smsStatusHint = "短信验证码已发送至 ${maskPhone(cleanPhone)}，请注意查收"
+                            )
+                        )
+                    }
+                    emitToast("短信验证码已发送")
+                    appendLog(LogDirection.RX, "TCL 短信验证码发送成功", "phone=${maskPhone(cleanPhone)}")
+                    startSmsCooldown(epoch)
+                }.onFailure { err ->
+                    val msg = err.message ?: "发送短信验证码失败"
+                    _uiState.update {
+                        it.copy(cloud = it.cloud.copy(smsStatusHint = null, loginError = msg))
+                    }
+                    emitToast("发送失败：$msg")
+                    appendLog(LogDirection.ERR, "TCL 短信验证码发送失败", msg)
+                }
+            } finally {
+                if (smsSendSeq.value == mySeq) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isSendingSmsCode = false)) }
+                }
             }
         }
     }
@@ -1032,22 +1224,64 @@ class TcastController {
     private fun startSmsCooldown(expectedEpoch: Long) {
         smsCooldownJob?.cancel()
         smsCooldownJob = scope.launch {
-            for (sec in 60 downTo 1) {
-                if (expectedEpoch != cloudSessionEpoch || _uiState.value.cloud.isLoggedIn) break
-                _uiState.update { it.copy(cloud = it.cloud.copy(smsCooldownSeconds = sec)) }
-                delay(1_000L)
-            }
-            if (expectedEpoch == cloudSessionEpoch) {
-                _uiState.update { it.copy(cloud = it.cloud.copy(smsCooldownSeconds = 0)) }
+            try {
+                for (sec in 60 downTo 1) {
+                    if (expectedEpoch != cloudSessionEpoch || _uiState.value.cloud.isLoggedIn) break
+                    _uiState.update { it.copy(cloud = it.cloud.copy(smsCooldownSeconds = sec)) }
+                    delay(1_000L)
+                }
+            } finally {
+                if (expectedEpoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(smsCooldownSeconds = 0)) }
+                }
             }
         }
     }
 
+    private suspend fun commitCloudLoginSuccess(
+        expectedStartEpoch: Long,
+        session: TclAccountSession,
+        successToast: String,
+        logSummary: String,
+        logRaw: String,
+        reportEquipment: Boolean
+    ): Boolean {
+        val committed = cloudAuthMutex.withLock {
+            if (expectedStartEpoch != cloudSessionEpoch) return@withLock false
+            cloudSessionEpoch++
+            cloudSessionJob.cancel()
+            cloudSessionJob = SupervisorJob(scope.coroutineContext[Job])
+            snapshotJob?.cancel()
+            snapshotJob = null
+            familyRefreshJob?.cancel()
+            familyRefreshJob = null
+            smsSendSeq.update { it + 1L }
+            smsSendJob?.cancel()
+            smsSendJob = null
+            smsCooldownJob?.cancel()
+            smsCooldownJob = null
+            lastFailedRefreshToken = null
+            lastFailedRefreshAtMs = 0L
+            PlatformBridge.saveCloudSession(session)
+            _uiState.update { it.copy(cloud = CloudRemoteUiState(session = session)) }
+            true
+        }
+        if (!committed) return false
+        emitToast(successToast)
+        appendLog(LogDirection.RX, logSummary, logRaw)
+        if (reportEquipment) {
+            launchCloudJob {
+                PlatformBridge.cloudReportEquipment(session)
+            }
+        }
+        cloudRefreshFamilyInfo(silent = false, useCurrentFamilyId = false)
+        return true
+    }
+
     fun cloudLoginWithSmsCode(phone: String, code: String) {
-        if (_uiState.value.cloud.isLoggingIn) return
-        val cleanPhone = phone.filter { it.isDigit() }
+        val cleanPhone = normalizeChinaPhone(phone)
         val cleanCode = code.filter { it.isDigit() }
-        if (!Regex("^1\\d{10}$").matches(cleanPhone)) {
+        if (!isValidChinaPhone(cleanPhone)) {
             _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入有效的 11 位中国大陆手机号")) }
             return
         }
@@ -1055,75 +1289,88 @@ class TcastController {
             _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入短信验证码（通常为 6 位数字）")) }
             return
         }
-        val epoch = ++cloudSessionEpoch
-        smsCooldownJob?.cancel()
-        smsCooldownJob = null
-        _uiState.update {
-            it.copy(cloud = it.cloud.copy(isLoggingIn = true, loginError = null))
+        if (!tryClaimCloudLogin()) return
+        // Cancel any lingering captcha wait, but keep SMS cooldown running if login fails
+        if (_uiState.value.cloud.isSendingSmsCode) {
+            smsSendSeq.update { it + 1L }
+            smsSendJob?.cancel()
+            smsSendJob = null
+            _uiState.update { it.copy(cloud = it.cloud.copy(isSendingSmsCode = false, smsStatusHint = null)) }
         }
+        val startEpoch = cloudSessionEpoch
         appendLog(LogDirection.TX, "TCL 鸿鹄短信验证码登录", "phone=${maskPhone(cleanPhone)}")
-        launchCloudJob {
-            val res = PlatformBridge.cloudLoginWithSmsCode(cleanPhone, cleanCode)
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess { session ->
-                PlatformBridge.saveCloudSession(session)
-                _uiState.update { it.copy(cloud = CloudRemoteUiState(session = session)) }
-                emitToast("登录成功：${session.displayName}")
-                appendLog(
-                    LogDirection.RX,
-                    "TCL 短信验证码登录成功并已保存凭证",
-                    "accountId=${session.accountId} nickname=${session.nickname.ifBlank { "-" }}"
-                )
-                launchCloudJob {
-                    PlatformBridge.cloudReportEquipment(session)
+        scope.launch {
+            try {
+                val res = PlatformBridge.cloudLoginWithSmsCode(cleanPhone, cleanCode)
+                if (startEpoch != cloudSessionEpoch) return@launch
+                res.onSuccess { session ->
+                    commitCloudLoginSuccess(
+                        expectedStartEpoch = startEpoch,
+                        session = session,
+                        successToast = "登录成功：${session.displayName}",
+                        logSummary = "TCL 短信验证码登录成功并已保存凭证",
+                        logRaw = "accountId=${session.accountId} nickname=${session.nickname.ifBlank { "-" }}",
+                        reportEquipment = true
+                    )
+                }.onFailure { err ->
+                    val msg = err.message ?: "验证码登录失败，请检查短信验证码"
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false, loginError = msg)) }
+                    emitToast("登录失败：$msg")
+                    appendLog(LogDirection.ERR, "TCL 短信验证码登录失败", msg)
                 }
-                cloudRefreshFamilyInfo(silent = false)
-            }.onFailure { err ->
-                val msg = err.message ?: "验证码登录失败，请检查短信验证码"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false, loginError = msg)) }
-                emitToast("登录失败：$msg")
-                appendLog(LogDirection.ERR, "TCL 短信验证码登录失败", msg)
+            } finally {
+                if (startEpoch == cloudSessionEpoch && !_uiState.value.cloud.isLoggedIn) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false)) }
+                }
             }
         }
     }
 
     fun cloudLoginWithPassword(phone: String, password: String) {
-        if (_uiState.value.cloud.isLoggingIn) return
-        val cleanPhone = phone.trim()
-        if (cleanPhone.isEmpty() || password.isEmpty()) {
+        val trimmed = phone.trim()
+        val normalized = normalizeChinaPhone(trimmed)
+        val account = if (isValidChinaPhone(normalized)) normalized else trimmed
+        if (account.isEmpty() || password.isEmpty()) {
             _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请输入手机号和密码")) }
             return
         }
-        val epoch = ++cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = true, loginError = null)) }
-        appendLog(LogDirection.TX, "TCL 鸿鹄账号密码登录", "phone=${maskPhone(cleanPhone)}")
-        launchCloudJob {
-            val res = PlatformBridge.cloudLoginWithPassword(cleanPhone, password)
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess { session ->
-                PlatformBridge.saveCloudSession(session)
-                _uiState.update { it.copy(cloud = CloudRemoteUiState(session = session)) }
-                emitToast("登录成功：${session.displayName}")
-                appendLog(
-                    LogDirection.RX,
-                    "TCL 账号登录成功并已保存凭证",
-                    "accountId=${session.accountId} nickname=${session.nickname.ifBlank { "-" }}"
-                )
-                launchCloudJob {
-                    PlatformBridge.cloudReportEquipment(session)
+        if (!tryClaimCloudLogin()) return
+        if (_uiState.value.cloud.isSendingSmsCode) {
+            smsSendSeq.update { it + 1L }
+            smsSendJob?.cancel()
+            smsSendJob = null
+            _uiState.update { it.copy(cloud = it.cloud.copy(isSendingSmsCode = false, smsStatusHint = null)) }
+        }
+        val startEpoch = cloudSessionEpoch
+        appendLog(LogDirection.TX, "TCL 鸿鹄账号密码登录", "phone=${maskPhone(account)}")
+        scope.launch {
+            try {
+                val res = PlatformBridge.cloudLoginWithPassword(account, password)
+                if (startEpoch != cloudSessionEpoch) return@launch
+                res.onSuccess { session ->
+                    commitCloudLoginSuccess(
+                        expectedStartEpoch = startEpoch,
+                        session = session,
+                        successToast = "登录成功：${session.displayName}",
+                        logSummary = "TCL 账号登录成功并已保存凭证",
+                        logRaw = "accountId=${session.accountId} nickname=${session.nickname.ifBlank { "-" }}",
+                        reportEquipment = true
+                    )
+                }.onFailure { err ->
+                    val msg = err.message ?: "登录失败，请检查手机号与密码"
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false, loginError = msg)) }
+                    emitToast("登录失败：$msg")
+                    appendLog(LogDirection.ERR, "TCL 账号登录失败", msg)
                 }
-                cloudRefreshFamilyInfo(silent = false)
-            }.onFailure { err ->
-                val msg = err.message ?: "登录失败，请检查手机号与密码"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false, loginError = msg)) }
-                emitToast("登录失败：$msg")
-                appendLog(LogDirection.ERR, "TCL 账号登录失败", msg)
+            } finally {
+                if (startEpoch == cloudSessionEpoch && !_uiState.value.cloud.isLoggedIn) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false)) }
+                }
             }
         }
     }
 
     fun cloudImportManualSession(accountId: String, token: String, refreshToken: String) {
-        if (_uiState.value.cloud.isLoggingIn) return
         val cleanId = accountId.trim()
         val cleanToken = token.trim().removePrefix("Bearer ").trim()
         val cleanRefresh = refreshToken.trim()
@@ -1131,124 +1378,166 @@ class TcastController {
             _uiState.update { it.copy(cloud = it.cloud.copy(loginError = "请填写 AccountID 和 AccessToken")) }
             return
         }
-        val epoch = ++cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = true, loginError = null)) }
-        launchCloudJob {
-            val draft = TclAccountSession(
-                accountId = cleanId,
-                token = cleanToken,
-                refreshToken = cleanRefresh,
-                loginTimeMs = PlatformBridge.currentTimeMillis()
-            )
-            val verifyRes = PlatformBridge.cloudFetchUserInfo(draft)
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            if (verifyRes.isFailure && verifyRes.exceptionOrNull() is CloudTokenExpiredException) {
-                val msg = verifyRes.exceptionOrNull()?.message ?: "导入的 Token 已失效或认证失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false, loginError = msg)) }
-                emitToast("凭证校验失败：$msg")
-                appendLog(LogDirection.ERR, "手动导入凭证校验失败", msg)
-                return@launchCloudJob
+        if (!tryClaimCloudLogin()) return
+        val startEpoch = cloudSessionEpoch
+        scope.launch {
+            try {
+                val draft = TclAccountSession(
+                    accountId = cleanId,
+                    token = cleanToken,
+                    refreshToken = cleanRefresh,
+                    loginTimeMs = PlatformBridge.currentTimeMillis()
+                )
+                val verifyRes = PlatformBridge.cloudFetchUserInfo(draft)
+                if (startEpoch != cloudSessionEpoch) return@launch
+                if (verifyRes.isFailure && verifyRes.exceptionOrNull() is CloudTokenExpiredException) {
+                    val msg = verifyRes.exceptionOrNull()?.message ?: "导入的 Token 已失效或认证失败"
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false, loginError = msg)) }
+                    emitToast("凭证校验失败：$msg")
+                    appendLog(LogDirection.ERR, "手动导入凭证校验失败", msg)
+                    return@launch
+                }
+                val verified = verifyRes.getOrElse { draft }
+                commitCloudLoginSuccess(
+                    expectedStartEpoch = startEpoch,
+                    session = verified,
+                    successToast = "已保存手动导入的 TCL 凭证",
+                    logSummary = "手动导入 TCL 账号凭证",
+                    logRaw = "accountId=${verified.accountId}",
+                    reportEquipment = false
+                )
+            } finally {
+                if (startEpoch == cloudSessionEpoch && !_uiState.value.cloud.isLoggedIn) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isLoggingIn = false)) }
+                }
             }
-            val verified = verifyRes.getOrElse { draft }
-            PlatformBridge.saveCloudSession(verified)
-            _uiState.update { it.copy(cloud = CloudRemoteUiState(session = verified)) }
-            emitToast("已保存手动导入的 TCL 凭证")
-            appendLog(LogDirection.SYS, "手动导入 TCL 账号凭证", "accountId=${verified.accountId}")
-            cloudRefreshFamilyInfo(silent = false)
         }
     }
 
     fun cloudRefreshSession() {
-        val session = _uiState.value.cloud.session ?: return
-        if (_uiState.value.cloud.isOperating) return
+        if (_uiState.value.cloud.session == null) return
+        if (!tryClaimCloudOperation()) return
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true, lastError = null)) }
         launchCloudJob {
-            val refreshed = tokenRefreshMutex.withLock {
-                if (session.refreshToken.isNotBlank()) {
-                    PlatformBridge.cloudRefreshToken(session)
-                } else {
-                    PlatformBridge.cloudFetchUserInfo(session)
+            try {
+                val refreshed = cloudAuthMutex.withLock {
+                    if (epoch != cloudSessionEpoch) return@withLock Result.failure(CancellationException("会话已变更"))
+                    val current = _uiState.value.cloud.session
+                        ?: return@withLock Result.failure(CloudTokenExpiredException("请先登录 TCL 账号"))
+                    val baseResult = if (current.refreshToken.isNotBlank()) {
+                        PlatformBridge.cloudRefreshToken(current).map { updated ->
+                            PlatformBridge.cloudFetchUserInfo(updated).getOrElse { updated }
+                        }
+                    } else {
+                        PlatformBridge.cloudFetchUserInfo(current)
+                    }
+                    if (epoch != cloudSessionEpoch) return@withLock Result.failure(CancellationException("会话已变更"))
+                    baseResult.onSuccess { withProfile ->
+                        lastFailedRefreshToken = null
+                        lastFailedRefreshAtMs = 0L
+                        PlatformBridge.saveCloudSession(withProfile)
+                        _uiState.update { it.copy(cloud = it.cloud.copy(session = withProfile)) }
+                    }
                 }
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            refreshed.onSuccess { updated ->
-                val withProfile = PlatformBridge.cloudFetchUserInfo(updated).getOrElse { updated }
-                if (epoch != cloudSessionEpoch) return@onSuccess
-                PlatformBridge.saveCloudSession(withProfile)
-                _uiState.update { it.copy(cloud = it.cloud.copy(session = withProfile, isOperating = false)) }
-                emitToast("TCL 账号凭证已刷新")
-                appendLog(LogDirection.SYS, "已刷新 TCL 账号凭证", "accountId=${withProfile.accountId}")
-                cloudRefreshFamilyInfo(silent = true)
-            }.onFailure { err ->
-                val msg = err.message ?: "刷新凭证失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false, lastError = msg)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "刷新 TCL 凭证失败", msg)
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                refreshed.onSuccess { withProfile ->
+                    emitToast("TCL 账号凭证已刷新")
+                    appendLog(LogDirection.SYS, "已刷新 TCL 账号凭证", "accountId=${withProfile.accountId}")
+                    cloudRefreshFamilyInfo(silent = true)
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "刷新凭证失败"
+                    _uiState.update { it.copy(cloud = it.cloud.copy(lastError = msg)) }
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "刷新 TCL 凭证失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
 
     fun cloudLogout() {
-        val session = _uiState.value.cloud.session
-        cloudSessionEpoch++
-        snapshotJob?.cancel()
-        snapshotJob = null
+        smsSendSeq.update { it + 1L }
+        smsSendJob?.cancel()
+        smsSendJob = null
         smsCooldownJob?.cancel()
         smsCooldownJob = null
+        snapshotJob?.cancel()
+        snapshotJob = null
+        familyRefreshJob?.cancel()
+        familyRefreshJob = null
         scope.launch {
-            cloudJobsMutex.withLock {
-                activeCloudJobs.forEach { it.cancel() }
-                activeCloudJobs.clear()
+            val prevSession = cloudAuthMutex.withLock {
+                val s = _uiState.value.cloud.session
+                cloudSessionEpoch++
+                cloudSessionJob.cancel()
+                cloudSessionJob = SupervisorJob(scope.coroutineContext[Job])
+                lastFailedRefreshToken = null
+                lastFailedRefreshAtMs = 0L
+                PlatformBridge.clearCloudSession()
+                _uiState.update { it.copy(cloud = CloudRemoteUiState()) }
+                s
             }
-        }
-        PlatformBridge.clearCloudSession()
-        _uiState.update { it.copy(cloud = CloudRemoteUiState()) }
-        emitToast("已退出 TCL 账号并清除本地凭证")
-        appendLog(LogDirection.SYS, "已退出 TCL 账号并清除凭证")
-        if (session != null) {
-            scope.launch { PlatformBridge.cloudLogout(session) }
+            emitToast("已退出 TCL 账号并清除本地凭证")
+            appendLog(LogDirection.SYS, "已退出 TCL 账号并清除凭证")
+            if (prevSession != null) {
+                PlatformBridge.cloudLogout(prevSession)
+            }
         }
     }
 
-    fun cloudRefreshFamilyInfo(silent: Boolean = false) {
+    fun cloudRefreshFamilyInfo(silent: Boolean = false, useCurrentFamilyId: Boolean = true) {
         if (_uiState.value.cloud.session == null) return
         val epoch = cloudSessionEpoch
         _uiState.update { it.copy(cloud = it.cloud.copy(isLoadingFamily = true, lastError = null)) }
-        launchCloudJob {
-            val currentFamilyId = _uiState.value.cloud.familyInfo?.familyId?.takeIf { it.isNotBlank() }
-            val result = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudGetFamilyInfo(sess, currentFamilyId)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            result.onSuccess { family ->
-                _uiState.update { state ->
-                    val prevSel = state.cloud.selectedDeviceId
-                    val nextSel = when {
-                        prevSel != null && family.devices.any { it.deviceId == prevSel } -> prevSel
-                        else -> family.devices.firstOrNull { it.isOnline }?.deviceId
-                            ?: family.devices.firstOrNull()?.deviceId
-                    }
-                    state.copy(
-                        cloud = state.cloud.copy(
-                            familyInfo = family,
-                            selectedDeviceId = nextSel,
-                            isLoadingFamily = false,
-                            lastError = null
-                        )
-                    )
+        familyRefreshJob?.cancel()
+        familyRefreshJob = launchCloudJob {
+            try {
+                val currentFamilyId = if (useCurrentFamilyId) {
+                    _uiState.value.cloud.familyInfo?.familyId?.takeIf { it.isNotBlank() }
+                } else {
+                    null
                 }
-                if (!silent) emitToast("已同步远程家庭：${family.devices.size} 台电视")
-                appendLog(
-                    LogDirection.RX,
-                    "同步远程家庭设备列表",
-                    "family=${family.name.ifBlank { family.familyId }} devices=${family.devices.size} members=${family.members.size}"
-                )
-            }.onFailure { err ->
-                val msg = err.message ?: "获取远程设备列表失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isLoadingFamily = false, lastError = msg)) }
-                if (!silent) emitToast(msg)
-                appendLog(LogDirection.ERR, "获取远程家庭设备失败", msg)
+                val result = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudGetFamilyInfo(sess, currentFamilyId)
+                }
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                result.onSuccess { family ->
+                    _uiState.update { state ->
+                        val prevSel = state.cloud.selectedDeviceId
+                        val nextSel = when {
+                            prevSel != null && family.devices.any { it.deviceId == prevSel } -> prevSel
+                            else -> family.devices.firstOrNull { it.isOnline }?.deviceId
+                                ?: family.devices.firstOrNull()?.deviceId
+                        }
+                        state.copy(
+                            cloud = state.cloud.copy(
+                                familyInfo = family,
+                                selectedDeviceId = nextSel,
+                                lastError = null
+                            )
+                        )
+                    }
+                    if (!silent) emitToast("已同步远程家庭：${family.devices.size} 台电视")
+                    appendLog(
+                        LogDirection.RX,
+                        "同步远程家庭设备列表",
+                        "family=${family.name.ifBlank { family.familyId }} devices=${family.devices.size} members=${family.members.size}"
+                    )
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "获取远程设备列表失败"
+                    _uiState.update { it.copy(cloud = it.cloud.copy(lastError = msg)) }
+                    if (!silent) emitToast(msg)
+                    appendLog(LogDirection.ERR, "获取远程家庭设备失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isLoadingFamily = false)) }
+                }
             }
         }
     }
@@ -1286,7 +1575,7 @@ class TcastController {
             val trigger = executeWithCloudAutoRefresh(epoch) { sess ->
                 PlatformBridge.cloudTriggerRemoteSnapshot(sess, device.deviceId)
             }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
+            if (!isActive || epoch != cloudSessionEpoch) return@launchCloudJob
             if (trigger.isFailure) {
                 val msg = trigger.exceptionOrNull()?.message ?: "触发远程截屏失败"
                 _uiState.update { it.copy(cloud = it.cloud.copy(snapshotState = CloudSnapshotState.Error(msg))) }
@@ -1305,7 +1594,7 @@ class TcastController {
                 val pollRes = executeWithCloudAutoRefresh(epoch) { sess ->
                     PlatformBridge.cloudPollRemoteSnapshotUrl(sess, device.deviceId)
                 }
-                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                if (!isActive || epoch != cloudSessionEpoch) return@launchCloudJob
                 if (pollRes.isFailure) {
                     val err = pollRes.exceptionOrNull()
                     lastPollError = err?.message
@@ -1319,16 +1608,23 @@ class TcastController {
                 }
                 val url = pollRes.getOrNull()
                 if (!url.isNullOrBlank()) {
-                    val bustedUrl = appendTickParam(url, PlatformBridge.currentTimeMillis())
-                    val imgRes = PlatformBridge.cloudDownloadBytes(bustedUrl)
-                    if (epoch != cloudSessionEpoch) return@launchCloudJob
+                    // Presigned URLs already carry query signatures and break if mutated; only cache-bust bare URLs
+                    val downloadUrl = if (url.contains('?')) url else appendTickParam(url, PlatformBridge.currentTimeMillis())
+                    val imgRes = PlatformBridge.cloudDownloadBytes(downloadUrl).let { first ->
+                        if (first.isFailure && downloadUrl != url) {
+                            PlatformBridge.cloudDownloadBytes(url)
+                        } else {
+                            first
+                        }
+                    }
+                    if (!isActive || epoch != cloudSessionEpoch) return@launchCloudJob
                     imgRes.onSuccess { bytes ->
                         val timeText = PlatformBridge.formatClockTime(PlatformBridge.currentTimeMillis())
                         _uiState.update {
                             it.copy(
                                 cloud = it.cloud.copy(
                                     snapshotState = CloudSnapshotState.Loaded(
-                                        imageUrl = bustedUrl,
+                                        imageUrl = url,
                                         imageBytes = bytes,
                                         capturedAtText = timeText
                                     )
@@ -1350,6 +1646,7 @@ class TcastController {
                     delay(SNAPSHOT_RETRY_INTERVAL_MS)
                 }
             }
+            if (!isActive || epoch != cloudSessionEpoch) return@launchCloudJob
             val timeoutMsg = lastPollError?.let { "远程截屏失败：$it" }
                 ?: "等待电视上传远程截屏超时（已轮询 $SNAPSHOT_MAX_ATTEMPTS 次），请稍后重试"
             _uiState.update { it.copy(cloud = it.cloud.copy(snapshotState = CloudSnapshotState.Error(timeoutMsg))) }
@@ -1359,7 +1656,6 @@ class TcastController {
     }
 
     fun cloudRemotePowerOff() {
-        if (_uiState.value.cloud.isOperating) return
         val device = _uiState.value.cloud.selectedDevice
         if (device == null) {
             emitToast("请先选择一台远程电视")
@@ -1369,29 +1665,33 @@ class TcastController {
             emitToast("设备当前离线，官方协议暂不支持远程开机")
             return
         }
+        if (!tryClaimCloudOperation()) return
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
         appendLog(LogDirection.TX, "发送远程关机指令 (actionType=002)", "deviceId=${device.deviceId}")
         launchCloudJob {
-            val res = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudRemotePowerOff(sess, device.deviceId)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess {
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast("已向 ${device.displayName} 下发远程关机指令")
-                appendLog(LogDirection.RX, "远程关机指令下发成功", device.displayName)
-            }.onFailure { err ->
-                val msg = err.message ?: "远程关机失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "远程关机失败", msg)
+            try {
+                val res = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudRemotePowerOff(sess, device.deviceId)
+                }
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                res.onSuccess {
+                    emitToast("已向 ${device.displayName} 下发远程关机指令")
+                    appendLog(LogDirection.RX, "远程关机指令下发成功", device.displayName)
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "远程关机失败"
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "远程关机失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
 
     fun cloudRemotePlayUrl(videoUrl: String) {
-        if (_uiState.value.cloud.isOperating) return
         val device = _uiState.value.cloud.selectedDevice
         if (device == null) {
             emitToast("请先选择一台远程电视")
@@ -1406,179 +1706,227 @@ class TcastController {
             emitToast("请输入 http:// 或 https:// 开头的视频链接")
             return
         }
+        if (cleanUrl.any { it == '"' || it == '\r' || it == '\n' || it == '\\' }) {
+            emitToast("视频链接包含非法控制字符或引号")
+            return
+        }
+        if (!tryClaimCloudOperation()) return
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
         appendLog(LogDirection.TX, "发送远程播控推送 (actionType=004)", "deviceId=${device.deviceId} url=${stripUrlQuery(cleanUrl)}")
         launchCloudJob {
-            val res = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudRemotePlayUrl(sess, device.deviceId, cleanUrl)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess {
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast("已向 ${device.displayName} 推送远程播放链接")
-                appendLog(LogDirection.RX, "远程播放链接推送成功", device.displayName)
-            }.onFailure { err ->
-                val msg = err.message ?: "远程推送播放失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "远程推送播放失败", msg)
+            try {
+                val res = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudRemotePlayUrl(sess, device.deviceId, cleanUrl)
+                }
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                res.onSuccess {
+                    emitToast("已向 ${device.displayName} 推送远程播放链接")
+                    appendLog(LogDirection.RX, "远程播放链接推送成功", device.displayName)
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "远程推送播放失败"
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "远程推送播放失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
 
     fun cloudBindTvDevice(qrOrDeviceId: String) {
-        if (_uiState.value.cloud.isOperating) return
         val parsed = CloudQrParser.extractTvDeviceId(qrOrDeviceId)
         if (parsed.isFailure) {
             emitToast(parsed.exceptionOrNull()?.message ?: "无效的绑定参数")
             return
         }
         val tvDeviceId = parsed.getOrThrow()
+        if (!tryClaimCloudOperation()) return
         val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
         appendLog(LogDirection.TX, "绑定远程电视", "familyId=$familyId deviceId=$tvDeviceId")
         launchCloudJob {
-            val res = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudBindTvDevice(sess, familyId, tvDeviceId)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess { updatedFamily ->
-                _uiState.update {
-                    it.copy(
-                        cloud = it.cloud.copy(
-                            familyInfo = updatedFamily,
-                            selectedDeviceId = tvDeviceId,
-                            isOperating = false
-                        )
-                    )
+            try {
+                val res = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudBindTvDevice(sess, familyId, tvDeviceId)
                 }
-                emitToast("已绑定远程电视 ($tvDeviceId)")
-                appendLog(LogDirection.RX, "远程电视绑定成功", "devices=${updatedFamily.devices.size}")
-            }.onFailure { err ->
-                val msg = err.message ?: "绑定电视失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "绑定远程电视失败", msg)
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                res.onSuccess { updatedFamily ->
+                    if (updatedFamily.devices.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                cloud = it.cloud.copy(
+                                    familyInfo = updatedFamily,
+                                    selectedDeviceId = tvDeviceId
+                                )
+                            )
+                        }
+                    } else {
+                        cloudRefreshFamilyInfo(silent = true, useCurrentFamilyId = false)
+                    }
+                    emitToast("已绑定远程电视 ($tvDeviceId)")
+                    appendLog(LogDirection.RX, "远程电视绑定成功", "devices=${updatedFamily.devices.size}")
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "绑定电视失败"
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "绑定远程电视失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
 
     fun cloudRemoveTvDevice(tvDeviceId: String) {
-        if (_uiState.value.cloud.isOperating) return
         val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
         if (familyId.isBlank()) return
+        if (!tryClaimCloudOperation()) return
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
         launchCloudJob {
-            val res = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudRemoveTvDevice(sess, familyId, tvDeviceId)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess {
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast("已解绑远程电视")
-                appendLog(LogDirection.SYS, "已解绑远程电视", tvDeviceId)
-                cloudRefreshFamilyInfo(silent = true)
-            }.onFailure { err ->
-                val msg = err.message ?: "解绑失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "解绑远程电视失败", msg)
+            try {
+                val res = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudRemoveTvDevice(sess, familyId, tvDeviceId)
+                }
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                res.onSuccess {
+                    if (_uiState.value.cloud.selectedDeviceId == tvDeviceId) {
+                        snapshotJob?.cancel()
+                        snapshotJob = null
+                        _uiState.update {
+                            it.copy(
+                                cloud = it.cloud.copy(
+                                    selectedDeviceId = null,
+                                    snapshotState = CloudSnapshotState.Idle
+                                )
+                            )
+                        }
+                    }
+                    emitToast("已解绑远程电视")
+                    appendLog(LogDirection.SYS, "已解绑远程电视", tvDeviceId)
+                    cloudRefreshFamilyInfo(silent = true)
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "解绑失败"
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "解绑远程电视失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
 
     fun cloudAcceptInvite(inviteCode: String) {
-        if (_uiState.value.cloud.isOperating) return
         val clean = inviteCode.trim()
         if (clean.isEmpty()) {
             emitToast("请输入家庭邀请码")
             return
         }
+        if (!tryClaimCloudOperation()) return
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
         launchCloudJob {
-            val res = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudAcceptFamilyInvite(sess, clean)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess {
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast("已成功加入家庭，正在同步设备")
-                appendLog(LogDirection.SYS, "通过邀请码加入家庭成功")
-                cloudRefreshFamilyInfo(silent = true)
-            }.onFailure { err ->
-                val msg = err.message ?: "加入家庭失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "通过邀请码加入家庭失败", msg)
+            try {
+                val res = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudAcceptFamilyInvite(sess, clean)
+                }
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                res.onSuccess {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(inviteCode = null)) }
+                    emitToast("已成功加入家庭，正在同步设备")
+                    appendLog(LogDirection.SYS, "通过邀请码加入家庭成功")
+                    cloudRefreshFamilyInfo(silent = true, useCurrentFamilyId = false)
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "加入家庭失败"
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "通过邀请码加入家庭失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
 
     fun cloudCreateInvite() {
-        if (_uiState.value.cloud.isOperating) return
         val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
         if (familyId.isBlank()) {
             emitToast("当前尚未加入任何家庭，请先绑定一台电视")
             return
         }
+        if (!tryClaimCloudOperation()) return
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
         launchCloudJob {
-            val res = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudCreateFamilyInvite(sess, familyId)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess { code ->
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false, inviteCode = code)) }
-                emitToast("已生成家庭邀请码：${code.code}")
-                appendLog(LogDirection.RX, "生成家庭邀请码", code.code)
-            }.onFailure { err ->
-                val msg = err.message ?: "生成邀请码失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "生成邀请码失败", msg)
+            try {
+                val res = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudCreateFamilyInvite(sess, familyId)
+                }
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                res.onSuccess { code ->
+                    _uiState.update { it.copy(cloud = it.cloud.copy(inviteCode = code)) }
+                    emitToast("已生成家庭邀请码：${code.code}")
+                    appendLog(LogDirection.RX, "生成家庭邀请码", maskInviteCode(code.code))
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "生成邀请码失败"
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "生成邀请码失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
 
     fun cloudUpdateFamilyName(newName: String) {
-        if (_uiState.value.cloud.isOperating) return
         val familyId = _uiState.value.cloud.familyInfo?.familyId.orEmpty()
         val clean = newName.trim()
         if (familyId.isBlank() || clean.isEmpty()) return
+        if (!tryClaimCloudOperation()) return
         val epoch = cloudSessionEpoch
-        _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = true)) }
         launchCloudJob {
-            val res = executeWithCloudAutoRefresh(epoch) { sess ->
-                PlatformBridge.cloudUpdateFamilyName(sess, familyId, clean)
-            }
-            if (epoch != cloudSessionEpoch) return@launchCloudJob
-            res.onSuccess { updated ->
-                // Preserve existing devices/members when /updateInfo only returns updated metadata
-                _uiState.update { state ->
-                    val current = state.cloud.familyInfo
-                    val merged = if (current != null) {
-                        current.copy(
-                            name = updated.name.ifBlank { clean },
-                            devices = updated.devices.ifEmpty { current.devices },
-                            members = updated.members.ifEmpty { current.members }
-                        )
-                    } else {
-                        updated.copy(name = updated.name.ifBlank { clean })
-                    }
-                    state.copy(cloud = state.cloud.copy(isOperating = false, familyInfo = merged))
+            try {
+                val res = executeWithCloudAutoRefresh(epoch) { sess ->
+                    PlatformBridge.cloudUpdateFamilyName(sess, familyId, clean)
                 }
-                emitToast("家庭名称已更新为：$clean")
-                appendLog(LogDirection.SYS, "更新家庭名称", clean)
-            }.onFailure { err ->
-                val msg = err.message ?: "更新家庭名称失败"
-                _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
-                emitToast(msg)
-                appendLog(LogDirection.ERR, "更新家庭名称失败", msg)
+                if (epoch != cloudSessionEpoch) return@launchCloudJob
+                res.onSuccess { updated ->
+                    // Preserve existing devices/members when /updateInfo only returns updated metadata
+                    _uiState.update { state ->
+                        val current = state.cloud.familyInfo
+                        val merged = if (current != null) {
+                            current.copy(
+                                name = updated.name.ifBlank { clean },
+                                devices = updated.devices.ifEmpty { current.devices },
+                                members = updated.members.ifEmpty { current.members }
+                            )
+                        } else {
+                            updated.copy(name = updated.name.ifBlank { clean })
+                        }
+                        state.copy(cloud = state.cloud.copy(familyInfo = merged))
+                    }
+                    emitToast("家庭名称已更新为：$clean")
+                    appendLog(LogDirection.SYS, "更新家庭名称", clean)
+                }.onFailure { err ->
+                    if (err is CancellationException) return@onFailure
+                    val msg = err.message ?: "更新家庭名称失败"
+                    emitToast(msg)
+                    appendLog(LogDirection.ERR, "更新家庭名称失败", msg)
+                }
+            } finally {
+                if (epoch == cloudSessionEpoch) {
+                    _uiState.update { it.copy(cloud = it.cloud.copy(isOperating = false)) }
+                }
             }
         }
     }
@@ -1599,24 +1947,37 @@ class TcastController {
             return first
         }
 
-        // Single-flight token refresh protected by Mutex
-        val refreshedSession = tokenRefreshMutex.withLock {
+        // Single-flight token refresh protected by cloudAuthMutex with failure cooldown
+        val refreshedSession = cloudAuthMutex.withLock {
             if (expectedEpoch != cloudSessionEpoch) return Result.failure(CancellationException("会话已变更"))
             val latest = _uiState.value.cloud.session
                 ?: return Result.failure(CloudTokenExpiredException("请先登录 TCL 账号"))
             if (latest.token != current.token) {
                 latest
             } else {
-                appendLog(LogDirection.SYS, "检测到 Token 失效，自动刷新凭证后重试")
-                val refreshed = PlatformBridge.cloudRefreshToken(latest)
-                if (expectedEpoch != cloudSessionEpoch) return Result.failure(CancellationException("会话已变更"))
-                if (refreshed.isSuccess) {
-                    val newSession = refreshed.getOrThrow()
-                    PlatformBridge.saveCloudSession(newSession)
-                    _uiState.update { it.copy(cloud = it.cloud.copy(session = newSession)) }
-                    newSession
-                } else {
+                val now = PlatformBridge.currentTimeMillis()
+                if (lastFailedRefreshToken == latest.refreshToken &&
+                    (now - lastFailedRefreshAtMs) < TOKEN_REFRESH_FAILURE_COOLDOWN_MS
+                ) {
                     null
+                } else {
+                    appendLog(LogDirection.SYS, "检测到 Token 失效，自动刷新凭证后重试")
+                    val refreshed = PlatformBridge.cloudRefreshToken(latest)
+                    if (expectedEpoch != cloudSessionEpoch) return Result.failure(CancellationException("会话已变更"))
+                    if (refreshed.isSuccess) {
+                        val newSession = refreshed.getOrThrow()
+                        lastFailedRefreshToken = null
+                        lastFailedRefreshAtMs = 0L
+                        PlatformBridge.saveCloudSession(newSession)
+                        _uiState.update { it.copy(cloud = it.cloud.copy(session = newSession)) }
+                        newSession
+                    } else {
+                        lastFailedRefreshToken = latest.refreshToken
+                        lastFailedRefreshAtMs = now
+                        val errMsg = refreshed.exceptionOrNull()?.message ?: "RefreshToken 已失效"
+                        appendLog(LogDirection.ERR, "自动刷新 Token 失败", errMsg)
+                        null
+                    }
                 }
             }
         } ?: return first
@@ -1628,8 +1989,25 @@ class TcastController {
         return if (phone.length >= 7) "${phone.take(3)}****${phone.takeLast(4)}" else phone
     }
 
-    private fun stripUrlQuery(url: String): String =
-        url.substringBefore("?").substringBefore("#")
+    private fun maskInviteCode(code: String): String {
+        val clean = code.trim()
+        return if (clean.length <= 4) "****" else "${clean.take(2)}****${clean.takeLast(2)}"
+    }
+
+    private fun stripUrlQuery(url: String): String {
+        val noQuery = url.substringBefore("?").substringBefore("#")
+        val schemeSep = noQuery.indexOf("://")
+        if (schemeSep < 0) return noQuery
+        val authorityStart = schemeSep + 3
+        val pathStart = noQuery.indexOf('/', authorityStart).let { if (it < 0) noQuery.length else it }
+        val authority = noQuery.substring(authorityStart, pathStart)
+        val atIdx = authority.lastIndexOf('@')
+        return if (atIdx >= 0) {
+            noQuery.substring(0, authorityStart) + authority.substring(atIdx + 1) + noQuery.substring(pathStart)
+        } else {
+            noQuery
+        }
+    }
 
     private fun appendTickParam(url: String, tick: Long): String {
         val fragIdx = url.indexOf('#')
@@ -1641,10 +2019,15 @@ class TcastController {
 
     fun dispose() {
         cloudSessionEpoch++
+        cloudSessionJob.cancel()
         connectJob?.cancel()
         snapshotJob?.cancel()
+        familyRefreshJob?.cancel()
+        smsSendJob?.cancel()
         smsCooldownJob?.cancel()
         tvAppsTimeoutJob?.cancel()
+        apkPushTimeoutJobs.values.forEach { it.cancel() }
+        apkPushTimeoutJobs.clear()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)
         commandChannel.close()
@@ -1665,5 +2048,6 @@ class TcastController {
         private const val AUTO_RECONNECT_COOLDOWN_MS = 5_000L
         private const val SNAPSHOT_MAX_ATTEMPTS = 8
         private const val SNAPSHOT_RETRY_INTERVAL_MS = 2_500L
+        private const val TOKEN_REFRESH_FAILURE_COOLDOWN_MS = 15_000L
     }
 }

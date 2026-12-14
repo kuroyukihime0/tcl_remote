@@ -5,11 +5,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -26,8 +29,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
@@ -39,9 +44,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,6 +68,7 @@ import com.tcast.cmp.protocol.TcastFraming
 import com.tcast.cmp.protocol.TcastUiState
 import com.tcast.cmp.theme.TcastRadii
 import com.tcast.cmp.theme.TcastThemeTokens
+import kotlinx.coroutines.launch
 
 /**
  * Dedicated dark immersive protocol terminal (#0B1020 monospace console).
@@ -76,13 +84,33 @@ fun TerminalScreen(
 ) {
     val ext = TcastThemeTokens.colors
     var cmdInput by rememberSaveable { mutableStateOf("") }
+    var hideHeartbeat by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
-    LaunchedEffect(state.logs.lastOrNull()?.id) {
-        if (state.logs.isNotEmpty()) {
-            listState.animateScrollToItem(state.logs.lastIndex)
+    val visibleLogs = remember(state.logs, hideHeartbeat) {
+        if (!hideHeartbeat) {
+            state.logs
+        } else {
+            state.logs.filterNot { entry ->
+                entry.raw.startsWith("150>>") ||
+                    entry.summary.contains("心跳") ||
+                    entry.summary == "150"
+            }
+        }
+    }
+
+    val isAtBottom by remember {
+        derivedStateOf {
+            !listState.canScrollForward
+        }
+    }
+
+    LaunchedEffect(visibleLogs.lastOrNull()?.id) {
+        if (visibleLogs.isNotEmpty() && isAtBottom && !listState.isScrollInProgress) {
+            listState.animateScrollToItem(visibleLogs.lastIndex)
         }
     }
 
@@ -168,7 +196,7 @@ fun TerminalScreen(
             )
         }
 
-        // Preset Command Pills
+        // Preset Command Pills + Heartbeat Filter
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -193,64 +221,130 @@ fun TerminalScreen(
                     )
                 }
             }
+            Surface(
+                shape = CircleShape,
+                color = if (hideHeartbeat) Color(0xFF1E3A5F) else ext.terminalSurface,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (hideHeartbeat) Color(0xFF38BDF8) else ext.terminalBorder
+                ),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { hideHeartbeat = !hideHeartbeat }
+            ) {
+                Text(
+                    text = if (hideHeartbeat) "已隐藏心跳" else "隐藏心跳",
+                    color = if (hideHeartbeat) Color(0xFF7DD3FC) else Color(0xFF94A3B8),
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
         }
 
-        // Monospace Log Stream
-        LazyColumn(
-            state = listState,
+        // Monospace Log Stream with text selection & scroll-to-bottom pill
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(TcastRadii.md))
-                .background(ext.terminalSurface)
-                .border(1.dp, ext.terminalBorder, RoundedCornerShape(TcastRadii.md)),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(state.logs, key = { it.id }) { entry ->
-                val tagColor = when (entry.direction) {
-                    LogDirection.TX -> Color(0xFF60A5FA)
-                    LogDirection.RX -> Color(0xFF34D399)
-                    LogDirection.SYS -> Color(0xFFA78BFA)
-                    LogDirection.ERR -> Color(0xFFF87171)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.Top,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = entry.timeText,
-                            color = Color(0xFF64748B),
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            softWrap = false
-                        )
-                        Text(
-                            text = "[${entry.direction.name}]",
-                            color = tagColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            softWrap = false
-                        )
-                        Text(
-                            text = entry.summary,
-                            color = Color(0xFFE2E8F0),
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1f)
-                        )
+            SelectionContainer {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(TcastRadii.md))
+                        .background(ext.terminalSurface)
+                        .border(1.dp, ext.terminalBorder, RoundedCornerShape(TcastRadii.md)),
+                    contentPadding = PaddingValues(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(visibleLogs, key = { it.id }) { entry ->
+                        val tagColor = when (entry.direction) {
+                            LogDirection.TX -> Color(0xFF60A5FA)
+                            LogDirection.RX -> Color(0xFF34D399)
+                            LogDirection.SYS -> Color(0xFFA78BFA)
+                            LogDirection.ERR -> Color(0xFFF87171)
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = entry.timeText,
+                                    color = Color(0xFF64748B),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = false
+                                )
+                                Text(
+                                    text = "[${entry.direction.name}]",
+                                    color = tagColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = false
+                                )
+                                Text(
+                                    text = entry.summary,
+                                    color = Color(0xFFE2E8F0),
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (entry.raw.isNotBlank()) {
+                                Text(
+                                    text = "  ${entry.raw}",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
                     }
-                    if (entry.raw.isNotBlank()) {
+                }
+            }
+
+            if (!isAtBottom && visibleLogs.isNotEmpty()) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xFF1E293B),
+                    border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            scope.launch {
+                                listState.animateScrollToItem(visibleLogs.lastIndex)
+                            }
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ArrowDownward,
+                            contentDescription = "回到底部",
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
                         Text(
-                            text = "  ${entry.raw}",
-                            color = Color(0xFF94A3B8),
+                            text = "回到底部",
+                            color = Color(0xFFE2E8F0),
                             fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            fontFamily = FontFamily.Monospace
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }

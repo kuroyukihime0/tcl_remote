@@ -47,7 +47,8 @@ expect object PlatformBridge {
         networkInfo: NetworkInfo,
         onDeviceFound: (TcastDevice) -> Unit,
         onDeviceOffline: (String) -> Unit,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        onStopped: (() -> Unit)? = null
     ): DiscoverySession
     suspend fun connectTcp(
         ip: String,

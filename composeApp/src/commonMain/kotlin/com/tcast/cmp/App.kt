@@ -10,14 +10,16 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,6 +27,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
@@ -143,8 +146,9 @@ fun App(
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val isWide = maxWidth >= 840.dp
+            val useRail = maxWidth >= 840.dp
             val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
             val statusLabel = when (val cs = state.connectionState) {
                 is ConnectionState.Connected -> cs.device.name
@@ -162,11 +166,11 @@ fun App(
             val openDeviceCenter = { showDeviceCenter = true }
             val closeDeviceCenter = { showDeviceCenter = false }
 
-            if (isWide) {
+            if (useRail) {
                 Row(modifier = Modifier.fillMaxSize()) {
                     DesktopRail(
                         items = navItems,
-                        selectedIndex = pagerState.currentPage,
+                        selectedIndex = if (showDeviceCenter) -1 else pagerState.currentPage,
                         onSelect = { idx ->
                             showDeviceCenter = false
                             scope.launch { pagerState.scrollToPage(idx) }
@@ -179,17 +183,19 @@ fun App(
                                 label = statusLabel,
                                 tint = statusTint,
                                 onClick = openDeviceCenter,
+                                selected = showDeviceCenter,
                                 maxWidth = 188.dp
                             )
                         }
                     )
 
-                    Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxSize()) {
+                        val isWideContent = maxWidth >= 760.dp
                         if (showDeviceCenter) {
                             DeviceCenterPage(
                                 state = state,
                                 controller = controller,
-                                isWide = true,
+                                isWide = isWideContent,
                                 statusLabel = statusLabel,
                                 statusTint = statusTint,
                                 onBack = closeDeviceCenter
@@ -200,20 +206,32 @@ fun App(
                                     page = pagerState.currentPage,
                                     state = state,
                                     controller = controller,
-                                    isWide = true,
+                                    isWide = isWideContent,
                                     darkTheme = darkTheme,
                                     onToggleTheme = toggleTheme,
                                     statusLabel = statusLabel,
                                     statusTint = statusTint,
                                     onOpenDeviceCenter = openDeviceCenter,
                                     onRemoteTouchpadModeChanged = { isRemoteTouchpadActive = it },
-                                    bottomPadding = 12.dp
+                                    bottomPadding = 12.dp,
+                                    terminalBottomPadding = 12.dp
                                 )
                             }
                         }
+
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .imePadding()
+                                .navigationBarsPadding()
+                                .padding(bottom = 16.dp)
+                        )
                     }
                 }
             } else {
+                val mobileContentBottomPadding = if (isImeVisible) 12.dp else navBarBottom + 88.dp
+                val mobileTerminalBottomPadding = if (isImeVisible) 12.dp else 88.dp
                 Box(modifier = Modifier.fillMaxSize()) {
                     HorizontalPager(
                         state = pagerState,
@@ -231,7 +249,8 @@ fun App(
                             statusTint = statusTint,
                             onOpenDeviceCenter = openDeviceCenter,
                             onRemoteTouchpadModeChanged = { isRemoteTouchpadActive = it },
-                            bottomPadding = 96.dp
+                            bottomPadding = mobileContentBottomPadding,
+                            terminalBottomPadding = mobileTerminalBottomPadding
                         )
                     }
 
@@ -243,9 +262,10 @@ fun App(
                     ) {
                         FloatingBottomDock(
                             items = navItems,
-                            selectedIndex = pagerState.currentPage,
+                            selectedIndex = pagerState.targetPage,
+                            isDarkSurface = !darkTheme && pagerState.currentPage == 3,
                             onSelect = { idx ->
-                                val current = pagerState.currentPage
+                                val current = pagerState.targetPage
                                 if (idx != current) {
                                     scope.launch {
                                         if (abs(idx - current) == 1) {
@@ -267,11 +287,7 @@ fun App(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = {}
-                                )
+                                .pointerInput(Unit) {}
                         ) {
                             DeviceCenterPage(
                                 state = state,
@@ -283,15 +299,17 @@ fun App(
                             )
                         }
                     }
+
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .imePadding()
+                            .navigationBarsPadding()
+                            .padding(bottom = if (!showDeviceCenter && !isImeVisible) 86.dp else 16.dp)
+                    )
                 }
             }
-
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = if (isWide || showDeviceCenter || isImeVisible) 18.dp else 96.dp)
-            )
         }
     }
 }
@@ -308,7 +326,8 @@ private fun MainTabContent(
     statusTint: androidx.compose.ui.graphics.Color,
     onOpenDeviceCenter: () -> Unit,
     onRemoteTouchpadModeChanged: (Boolean) -> Unit,
-    bottomPadding: androidx.compose.ui.unit.Dp
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    terminalBottomPadding: androidx.compose.ui.unit.Dp
 ) {
     if (page == 3) {
         // Dedicated dark immersive terminal canvas (#0B1020)
@@ -325,7 +344,7 @@ private fun MainTabContent(
                     maxWidth = 136.dp
                 )
             },
-            bottomPadding = bottomPadding
+            bottomPadding = terminalBottomPadding
         )
         return
     }
@@ -385,6 +404,8 @@ private fun MainTabContent(
                 hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
                 isWide = isWide,
                 onSendSmsCode = { phone -> controller.cloudSendSmsVerifyCode(phone) },
+                onCancelSmsCaptcha = { controller.cancelSmsCaptchaWait() },
+                onClearLoginError = { controller.clearCloudLoginError() },
                 onLoginWithSmsCode = { phone, code -> controller.cloudLoginWithSmsCode(phone, code) },
                 onLoginWithPassword = { phone, pwd -> controller.cloudLoginWithPassword(phone, pwd) },
                 onImportManualSession = { id, tok, ref -> controller.cloudImportManualSession(id, tok, ref) },
@@ -408,6 +429,7 @@ private fun MainTabContent(
                 isWide = isWide,
                 onPickApk = { controller.pickAndAddLocalApk() },
                 onPushApk = { controller.pushLocalApk(it) },
+                onRemoveLocalApk = { controller.removeLocalApk(it) },
                 onQueryTvApps = { controller.queryTvApps() },
                 onOpenTvApp = { controller.openTvApp(it) },
                 onUninstallTvApp = { controller.uninstallTvApp(it) },

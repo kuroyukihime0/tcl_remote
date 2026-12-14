@@ -20,8 +20,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -44,6 +47,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -62,8 +66,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -294,7 +301,7 @@ private fun ConnectionPolicyCard(
 ) {
     val ext = TcastThemeTokens.colors
     val defaultName = remember { PlatformBridge.getDeviceName() }
-    var nameInput by remember { mutableStateOf(state.settings.customDeviceName) }
+    var nameInput by rememberSaveable { mutableStateOf(state.settings.customDeviceName) }
 
     LaunchedEffect(state.settings.customDeviceName) {
         nameInput = state.settings.customDeviceName
@@ -362,6 +369,8 @@ private fun ConnectionPolicyCard(
                     )
                 },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onSetCustomDeviceName(nameInput) }),
                 shape = RoundedCornerShape(TcastRadii.sm),
                 modifier = Modifier.weight(1f)
             )
@@ -369,7 +378,10 @@ private fun ConnectionPolicyCard(
                 onClick = { onSetCustomDeviceName(nameInput) },
                 shape = CircleShape,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ext.buttonPrimary,
+                    contentColor = Color.White
+                )
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Save,
@@ -509,7 +521,7 @@ private fun BrandHeroCard() {
                     )
                 }
                 Text(
-                    text = "TCL 电视局域网遥控 · 本地 APK 推送 · 协议调试控制台",
+                    text = "TCL 电视局域网与广域网遥控 · 本地 APK 推送 · 协议调试控制台",
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
                     color = ext.textSecondary
@@ -521,7 +533,7 @@ private fun BrandHeroCard() {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FeatureTag("零账号登录依赖", ext.semanticGreen)
+            FeatureTag("局域网免登录", ext.semanticGreen)
             FeatureTag("Compose Multiplatform", ext.primaryBlue)
             FeatureTag("UDP 6537 + TCP 6553", ext.accentCyan)
             FeatureTag(if (PlatformBridge.isDesktop) "Desktop 桌面端" else "Android 移动端", ext.accentPurple)
@@ -589,13 +601,16 @@ private fun GitHubUpdateCard(
                 enabled = !isChecking,
                 shape = CircleShape,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ext.buttonPrimary,
+                    contentColor = Color.White
+                )
             ) {
                 if (isChecking) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = Color.White
+                        color = LocalContentColor.current
                     )
                     Spacer(Modifier.width(8.dp))
                     Text("检查中", fontSize = 13.sp, maxLines = 1, softWrap = false)
@@ -792,7 +807,9 @@ private fun GitHubUpdateCard(
                                 text = rel.releaseNotes,
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp,
-                                color = ext.textPrimary
+                                color = ext.textPrimary,
+                                maxLines = 12,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -815,7 +832,10 @@ private fun GitHubUpdateCard(
                         Button(
                             onClick = { onOpenUrl(rel.downloadUrl) },
                             shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(containerColor = ext.primaryBlue),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ext.buttonPrimary,
+                                contentColor = Color.White
+                            ),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -939,7 +959,15 @@ private fun SettingSwitchRow(
 ) {
     val ext = TcastThemeTokens.colors
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(TcastRadii.xs))
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -960,10 +988,10 @@ private fun SettingSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
-                checkedTrackColor = ext.primaryBlue
+                checkedTrackColor = ext.buttonPrimary
             )
         )
     }
@@ -986,7 +1014,9 @@ private fun InfoKeyValueRow(
         Text(
             text = label,
             fontSize = 13.sp,
-            color = ext.textSecondary
+            color = ext.textSecondary,
+            maxLines = 1,
+            softWrap = false
         )
         Spacer(Modifier.width(12.dp))
         Text(
@@ -995,8 +1025,10 @@ private fun InfoKeyValueRow(
             fontWeight = FontWeight.Medium,
             fontFamily = FontFamily.Monospace,
             color = ext.textPrimary,
+            textAlign = TextAlign.End,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
     }
     if (!isLast) {
