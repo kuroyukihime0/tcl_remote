@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Monochrome TV frame outline -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31.5,29h37a9,9 0,0 1,9 9v10 M55,68h-23.5a9,9 0,0 1,-9 -9v-21a9,9 0,0 1,9 -9"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.6" />
+
+    <!-- Pill TV stand -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M38,73.5h17a2,2 0,0 1,0 4h-17a2,2 0,0 1,0 -4z" />
+
+    <!-- Wireless cast origin + arcs -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M31.5,57a3,3 0,1 0,0 6a3,3 0,1 0,0 -6z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31.5,50 A10,10 0 0 1 41.5,60"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31.5,42.5 A17.5,17.5 0 0 1 49,60"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+
+    <!-- Remote D-Pad ring + center dot -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M71.5,51.5a13,13 0,1 0,0 26a13,13 0,1 0,0 -26z"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3.6" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M71.5,61a3.5,3.5 0,1 0,0 7a3.5,3.5 0,1 0,0 -7z" />
+</vector>

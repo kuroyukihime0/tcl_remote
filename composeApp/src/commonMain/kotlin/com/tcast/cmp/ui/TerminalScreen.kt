@@ -1,0 +1,298 @@
+package com.tcast.cmp.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tcast.cmp.protocol.LogDirection
+import com.tcast.cmp.protocol.TcastFraming
+import com.tcast.cmp.protocol.TcastUiState
+import com.tcast.cmp.theme.TcastRadii
+import com.tcast.cmp.theme.TcastThemeTokens
+
+/**
+ * Dedicated dark immersive protocol terminal (#0B1020 monospace console).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TerminalScreen(
+    state: TcastUiState,
+    onSendRaw: (String) -> Unit,
+    onClearLogs: () -> Unit,
+    headerAction: @Composable () -> Unit,
+    bottomPadding: Dp
+) {
+    val ext = TcastThemeTokens.colors
+    var cmdInput by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val density = LocalDensity.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+
+    LaunchedEffect(state.logs.size) {
+        if (state.logs.isNotEmpty()) {
+            listState.animateScrollToItem(state.logs.lastIndex)
+        }
+    }
+
+    val presets = listOf(
+        "159 握手" to TcastFraming.HANDSHAKE_COMMAND,
+        "150 心跳" to TcastFraming.HEARTBEAT_COMMAND,
+        "223 应用列表" to "223>>GET",
+        "149 Home" to "149>>19",
+        "225 截屏" to "225"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ext.terminalCanvas)
+            .statusBarsPadding()
+            .imePadding()
+            .then(if (!isImeVisible) Modifier.navigationBarsPadding() else Modifier)
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = 14.dp,
+                bottom = if (isImeVisible) 12.dp else bottomPadding + 10.dp
+            ),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Terminal, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(22.dp))
+                    Text(
+                        text = "协议控制台",
+                        color = Color(0xFFF1F5F9),
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                headerAction()
+                Surface(
+                    shape = CircleShape,
+                    color = ext.terminalSurface,
+                    border = BorderStroke(1.dp, ext.terminalBorder),
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClearLogs)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空日志", tint = Color(0xFF94A3B8), modifier = Modifier.size(17.dp))
+                    }
+                }
+            }
+            Text(
+                text = "4-byte BE Length Frame · AES-128-CBC / Plaintext",
+                color = Color(0xFF94A3B8),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        // Preset Command Pills
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            presets.forEach { (label, raw) ->
+                Surface(
+                    shape = CircleShape,
+                    color = ext.terminalSurface,
+                    border = BorderStroke(1.dp, ext.terminalBorder),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { onSendRaw(raw) }
+                ) {
+                    Text(
+                        text = label,
+                        color = Color(0xFF38BDF8),
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        // Monospace Log Stream
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(TcastRadii.md))
+                .background(ext.terminalSurface)
+                .border(1.dp, ext.terminalBorder, RoundedCornerShape(TcastRadii.md)),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(state.logs, key = { it.id }) { entry ->
+                val tagColor = when (entry.direction) {
+                    LogDirection.TX -> Color(0xFF60A5FA)
+                    LogDirection.RX -> Color(0xFF34D399)
+                    LogDirection.SYS -> Color(0xFFA78BFA)
+                    LogDirection.ERR -> Color(0xFFF87171)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = entry.timeText,
+                            color = Color(0xFF64748B),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            softWrap = false
+                        )
+                        Text(
+                            text = "[${entry.direction.name}]",
+                            color = tagColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            softWrap = false
+                        )
+                        Text(
+                            text = entry.summary,
+                            color = Color(0xFFE2E8F0),
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (entry.raw.isNotBlank()) {
+                        Text(
+                            text = "  ${entry.raw}",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        }
+
+        // Raw Command Input Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = cmdInput,
+                onValueChange = { cmdInput = it },
+                placeholder = {
+                    Text(
+                        text = "原始指令，如 149>>15 或 223>>GET",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF64748B),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(TcastRadii.sm),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color(0xFF38BDF8),
+                    unfocusedBorderColor = ext.terminalBorder,
+                    focusedContainerColor = ext.terminalSurface,
+                    unfocusedContainerColor = ext.terminalSurface,
+                    focusedTextColor = Color(0xFFF8FAFC),
+                    unfocusedTextColor = Color(0xFFF8FAFC)
+                ),
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    if (cmdInput.isNotBlank()) {
+                        onSendRaw(cmdInput.trim())
+                        cmdInput = ""
+                    }
+                },
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF1D4ED8),
+                    contentColor = Color.White
+                ),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "发送", modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}

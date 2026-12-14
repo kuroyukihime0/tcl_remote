@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Base cool tech blue diagonal gradient -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="102"
+                android:endY="104"
+                android:startX="6"
+                android:startY="6"
+                android:type="linear">
+                <item android:color="#FF1E3A8A" android:offset="0.0" />
+                <item android:color="#FF1D4ED8" android:offset="0.54" />
+                <item android:color="#FF0E7490" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle ambient cyan glow (top-right) -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="92"
+                android:centerY="16"
+                android:gradientRadius="58"
+                android:type="radial">
+                <item android:color="#5C38BDF8" android:offset="0.0" />
+                <item android:color="#0038BDF8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle ambient purple glow (bottom-left) -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="14"
+                android:centerY="94"
+                android:gradientRadius="56"
+                android:type="radial">
+                <item android:color="#6B6D28D9" android:offset="0.0" />
+                <item android:color="#006D28D9" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

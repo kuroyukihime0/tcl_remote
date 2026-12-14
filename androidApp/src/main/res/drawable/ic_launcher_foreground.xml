@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft shadow below TV deck card -->
+    <path
+        android:fillColor="#300B1120"
+        android:pathData="M31.5,30.5h37a10,10 0,0 1,10 10v21.5a10,10 0,0 1,-10 10h-37a10,10 0,0 1,-10 -10v-21.5a10,10 0,0 1,10 -10z" />
+
+    <!-- Two-Layer Soft-Tonal TV Deck Card (headerTint top layer) -->
+    <path
+        android:fillColor="#FFE6EFFD"
+        android:pathData="M31.5,27.5h37a10,10 0,0 1,10 10v21.5a10,10 0,0 1,-10 10h-37a10,10 0,0 1,-10 -10v-21.5a10,10 0,0 1,10 -10z" />
+
+    <!-- Lower white sheetCanvas inside TV card (top-rounded 7.5dp, bottom-rounded 10dp) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M29,36.2h42a7.5,7.5 0,0 1,7.5 7.5v15.3a10,10 0,0 1,-10 10h-37a10,10 0,0 1,-10 -10v-15.3a7.5,7.5 0,0 1,7.5 -7.5z" />
+
+    <!-- Header pill indicator -->
+    <path
+        android:fillColor="#571D4ED8"
+        android:pathData="M30.25,30.8h13a1.25,1.25 0,0 1,0 2.5h-13a1.25,1.25 0,0 1,0 -2.5z" />
+
+    <!-- Header top-right cyan status dot -->
+    <path
+        android:fillColor="#A60E7490"
+        android:pathData="M69.15,30.4a1.65,1.65 0,1 0,0 3.3a1.65,1.65 0,1 0,0 -3.3z" />
+
+    <!-- Pill TV stand bar -->
+    <path
+        android:fillColor="#E0E9F0FD"
+        android:pathData="M38,73.5h18a2,2 0,0 1,0 4h-18a2,2 0,0 1,0 -4z" />
+
+    <!-- Wireless LAN Cast origin dot -->
+    <path
+        android:fillColor="#FF1D4ED8"
+        android:pathData="M31,57.3a3.2,3.2 0,1 0,0 6.4a3.2,3.2 0,1 0,0 -6.4z" />
+
+    <!-- Inner wireless cast arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31,50.3 A10.2,10.2 0 0 1 41.2,60.5"
+        android:strokeColor="#FF1D4ED8"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.3" />
+
+    <!-- Outer wireless cast arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31,42.7 A17.8,17.8 0 0 1 48.8,60.5"
+        android:strokeColor="#FF0E7490"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.3" />
+
+    <!-- Floating Remote D-Pad badge soft shadow -->
+    <path
+        android:fillColor="#380B1120"
+        android:pathData="M71.5,51.7a14.8,14.8 0,1 0,0 29.6a14.8,14.8 0,1 0,0 -29.6z" />
+
+    <!-- Floating Remote D-Pad dark navy halo -->
+    <path
+        android:fillColor="#FF0F1B33"
+        android:pathData="M71.5,49.7a14.8,14.8 0,1 0,0 29.6a14.8,14.8 0,1 0,0 -29.6z" />
+
+    <!-- Inner D-Pad gradient disc -->
+    <path android:pathData="M71.5,51.7a12.8,12.8 0,1 0,0 25.6a12.8,12.8 0,1 0,0 -25.6z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="84.3"
+                android:endY="77.3"
+                android:startX="58.7"
+                android:startY="51.7"
+                android:type="linear">
+                <item android:color="#FF6D28D9" android:offset="0.0" />
+                <item android:color="#FF1D4ED8" android:offset="0.56" />
+                <item android:color="#FF06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- D-Pad directional dots: Up / Down / Left / Right -->
+    <path
+        android:fillColor="#F0E0F2FE"
+        android:pathData="M71.5,54.9a1.6,1.6 0,1 0,0 3.2a1.6,1.6 0,1 0,0 -3.2z" />
+    <path
+        android:fillColor="#F0E0F2FE"
+        android:pathData="M71.5,70.9a1.6,1.6 0,1 0,0 3.2a1.6,1.6 0,1 0,0 -3.2z" />
+    <path
+        android:fillColor="#F0E0F2FE"
+        android:pathData="M63.5,62.9a1.6,1.6 0,1 0,0 3.2a1.6,1.6 0,1 0,0 -3.2z" />
+    <path
+        android:fillColor="#F0E0F2FE"
+        android:pathData="M79.5,62.9a1.6,1.6 0,1 0,0 3.2a1.6,1.6 0,1 0,0 -3.2z" />
+
+    <!-- Center OK ring -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M71.5,60.9a3.6,3.6 0,1 0,0 7.2a3.6,3.6 0,1 0,0 -7.2z" />
+    <path
+        android:fillColor="#FF1D4ED8"
+        android:pathData="M71.5,63.0a1.5,1.5 0,1 0,0 3.0a1.5,1.5 0,1 0,0 -3.0z" />
+</vector>

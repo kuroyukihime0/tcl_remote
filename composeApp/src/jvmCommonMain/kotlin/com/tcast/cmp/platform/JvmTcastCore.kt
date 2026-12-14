@@ -1,0 +1,523 @@
+package com.tcast.cmp.platform
+
+import com.tcast.cmp.protocol.CryptoMode
+import com.tcast.cmp.protocol.DiscoveryPacket
+import com.tcast.cmp.protocol.LocalApkItem
+import com.tcast.cmp.protocol.TcastDevice
+import com.tcast.cmp.protocol.TcastFraming
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.plugins.autohead.AutoHeadResponse
+import io.ktor.server.plugins.partialcontent.PartialContent
+import io.ktor.server.response.respond
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
+import io.ktor.util.cio.readChannel
+import io.ktor.utils.io.ByteReadChannel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.ZipFile
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
+
+/**
+ * Shared JVM/Android low-level T-Cast networking, AES-128-CBC cipher,
+ * APK manifest parser, and Ktor CIO APK HTTP server.
+ */
+object JvmTcastCore {
+    private val LEGACY_AES_KEY = "tnscreentnscreen".toByteArray(Charsets.UTF_8)
+    private val LEGACY_AES_IV = byteArrayOf(
+        0x12, 0x34, 0x56, 0x78,
+        0x90.toByte(), 0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(),
+        0x12, 0x34, 0x56, 0x78,
+        0x90.toByte(), 0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte()
+    )
+
+    fun formatClockTime(millis: Long): String {
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+        return fmt.format(Date(millis))
+    }
+
+    fun getLanNetworkInfo(): NetworkInfo {
+        return runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (ni in interfaces) {
+                if (!ni.isUp || ni.isLoopback || ni.isVirtual) continue
+                for (ifAddr in ni.interfaceAddresses) {
+                    val addr = ifAddr.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        val ip = addr.hostAddress
+                        val bcast = ifAddr.broadcast?.hostAddress ?: fallbackBroadcast(ip)
+                        return NetworkInfo(localIp = ip, broadcastIp = bcast)
+                    }
+                }
+            }
+            NetworkInfo(null, "255.255.255.255")
+        }.getOrElse {
+            NetworkInfo(null, "255.255.255.255")
+        }
+    }
+
+    private fun fallbackBroadcast(localIp: String?): String {
+        if (localIp == null) return "255.255.255.255"
+        val parts = localIp.split(".")
+        return if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}.255" else "255.255.255.255"
+    }
+
+    fun legacyAesEncrypt(input: ByteArray): ByteArray? = runCatching {
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(LEGACY_AES_KEY, "AES"), IvParameterSpec(LEGACY_AES_IV))
+        cipher.doFinal(input)
+    }.getOrNull()
+
+    fun legacyAesDecrypt(input: ByteArray): ByteArray? = runCatching {
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(LEGACY_AES_KEY, "AES"), IvParameterSpec(LEGACY_AES_IV))
+        cipher.doFinal(input)
+    }.getOrNull()
+
+    fun startUdpDiscovery(
+        networkInfo: NetworkInfo,
+        onDeviceFound: (TcastDevice) -> Unit,
+        onDeviceOffline: (String) -> Unit,
+        onLog: (String) -> Unit
+    ): DiscoverySession {
+        val running = AtomicBoolean(true)
+        var socketRef: DatagramSocket? = null
+
+        val worker = thread(name = "TcastUdpDiscovery", isDaemon = true) {
+            try {
+                val socket = if (!networkInfo.localIp.isNullOrBlank()) {
+                    runCatching {
+                        DatagramSocket(0, InetAddress.getByName(networkInfo.localIp))
+                    }.getOrElse { DatagramSocket() }
+                } else {
+                    DatagramSocket()
+                }
+                socketRef = socket
+                socket.broadcast = true
+                socket.soTimeout = 1000
+
+                val targetAddr = InetAddress.getByName(networkInfo.broadcastIp ?: "255.255.255.255")
+                var lastProbeMs = 0L
+                val buf = ByteArray(2048)
+
+                while (running.get()) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastProbeMs >= 2500L) {
+                        val probe = TcastFraming.buildDiscoveryProbe(now / 1000L, TcastFraming.IPMSG_BR_ENTRY)
+                        val pkt = DatagramPacket(probe, probe.size, targetAddr, TcastFraming.UDP_DISCOVERY_PORT)
+                        runCatching { socket.send(pkt) }.onFailure {
+                            onLog("UDP 广播发送异常: ${it.message}")
+                        }
+                        lastProbeMs = now
+                    }
+                    try {
+                        val recv = DatagramPacket(buf, buf.size)
+                        socket.receive(recv)
+                        val text = String(recv.data, recv.offset, recv.length, Charsets.UTF_8)
+                        val sourceIp = recv.address.hostAddress.orEmpty()
+                        when (val parsed = TcastFraming.parseDiscoveryPacket(text, sourceIp, System.currentTimeMillis())) {
+                            is DiscoveryPacket.Online -> {
+                                if (parsed.needsAnsEntryReply) {
+                                    // Mirror libtcast.so Broadcast::discoveryDevices: reply unicast IPMSG_ANSENTRY (3)
+                                    val ans = TcastFraming.buildDiscoveryProbe(
+                                        System.currentTimeMillis() / 1000L,
+                                        TcastFraming.IPMSG_ANSENTRY
+                                    )
+                                    val replyPkt = DatagramPacket(ans, ans.size, recv.address, recv.port)
+                                    runCatching { socket.send(replyPkt) }
+                                }
+                                onDeviceFound(parsed.device)
+                            }
+                            is DiscoveryPacket.Offline -> onDeviceOffline(parsed.ip)
+                            null -> Unit
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        // continue polling until stopped
+                    }
+                }
+            } catch (e: Exception) {
+                if (running.get()) {
+                    onLog("UDP 扫描线程退出: ${e.message}")
+                }
+            } finally {
+                runCatching { socketRef?.close() }
+            }
+        }
+
+        return object : DiscoverySession {
+            override fun stop() {
+                running.set(false)
+                runCatching { socketRef?.close() }
+                worker.interrupt()
+            }
+        }
+    }
+
+    suspend fun connectTcp(
+        ip: String,
+        port: Int,
+        onMessage: (String) -> Unit,
+        onDisconnected: (String) -> Unit,
+        onLog: (String) -> Unit
+    ): Result<TcpSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val socket = Socket()
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(ip, port), 5000)
+
+            val closed = AtomicBoolean(false)
+            val cryptoModeRef = AtomicReference(CryptoMode.Plain)
+            val sendLock = Any()
+            val outStream = socket.getOutputStream()
+            val inStream = DataInputStream(socket.getInputStream())
+
+            val reader = thread(name = "TcastTcpRecv-$ip", isDaemon = true) {
+                try {
+                    val header = ByteArray(4)
+                    while (!closed.get()) {
+                        inStream.readFully(header)
+                        val len = TcastFraming.decodeLength(header)
+                        if (len <= 0 || len > 1024 * 1024) {
+                            throw EOFException("非法协议帧长度: $len")
+                        }
+                        val payload = ByteArray(len)
+                        inStream.readFully(payload)
+                        val decoded = decodePayload(payload, cryptoModeRef.get())
+                        onMessage(decoded)
+                    }
+                } catch (e: Exception) {
+                    if (!closed.getAndSet(true)) {
+                        runCatching { socket.close() }
+                        onDisconnected(e.message ?: "远端关闭连接")
+                    }
+                }
+            }
+
+            object : TcpSession {
+                override fun setCryptoMode(mode: CryptoMode) {
+                    cryptoModeRef.set(mode)
+                }
+
+                override suspend fun sendCommand(rawCommand: String, encrypt: Boolean): Result<Unit> =
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            if (closed.get()) error("Socket 已关闭")
+                            val rawBytes = rawCommand.toByteArray(Charsets.UTF_8)
+                            val payload = if (encrypt) {
+                                legacyAesEncrypt(rawBytes) ?: rawBytes
+                            } else {
+                                rawBytes
+                            }
+                            val frame = TcastFraming.encodeFrame(payload)
+                            synchronized(sendLock) {
+                                outStream.write(frame)
+                                outStream.flush()
+                            }
+                        }
+                    }
+
+                override fun close() {
+                    if (!closed.getAndSet(true)) {
+                        runCatching { socket.close() }
+                        reader.interrupt()
+                        onLog("TCP Socket 已关闭 ($ip:$port)")
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Exact match with libtcast.so TcpSocket::recvTcpData (0x37b2c):
+     * - When negotiated mode is LegacyAes: try AES decrypt first and validate via isValidProtocolData;
+     *   if that fails, fall back to raw plaintext if valid.
+     * - When negotiated mode is Plain: check isValidProtocolData on raw bytes first;
+     *   if not valid, fall back to AES decrypt.
+     */
+    private fun decodePayload(payload: ByteArray, mode: CryptoMode): String {
+        if (mode == CryptoMode.LegacyAes) {
+            val decrypted = legacyAesDecrypt(payload)
+            if (decrypted != null && TcastFraming.isValidProtocolData(decrypted)) {
+                return decrypted.toString(Charsets.UTF_8)
+            }
+            if (TcastFraming.isValidProtocolData(payload)) {
+                return payload.toString(Charsets.UTF_8)
+            }
+            if (decrypted != null) {
+                return decrypted.toString(Charsets.UTF_8)
+            }
+            return payload.toString(Charsets.UTF_8)
+        } else {
+            if (TcastFraming.isValidProtocolData(payload)) {
+                return payload.toString(Charsets.UTF_8)
+            }
+            val decrypted = legacyAesDecrypt(payload)
+            if (decrypted != null && TcastFraming.isValidProtocolData(decrypted)) {
+                return decrypted.toString(Charsets.UTF_8)
+            }
+            return payload.toString(Charsets.UTF_8)
+        }
+    }
+
+    fun buildLocalApkItem(
+        file: File,
+        packageNameOverride: String? = null,
+        appNameOverride: String? = null
+    ): LocalApkItem {
+        val md5 = computeMd5(file)
+        val baseName = file.name.removeSuffix(".apk")
+        val resolvedPkg = packageNameOverride?.takeIf { it.isNotBlank() }
+            ?: ApkManifestParser.extractPackageName(file)
+            ?: inferPackageName(baseName)
+        val resolvedAppName = appNameOverride?.takeIf { it.isNotBlank() } ?: baseName
+        return LocalApkItem(
+            id = "$md5-${file.length()}",
+            fileName = file.name,
+            appName = resolvedAppName,
+            packageName = resolvedPkg,
+            filePath = file.absolutePath,
+            sizeBytes = file.length(),
+            md5 = md5
+        )
+    }
+
+    private fun inferPackageName(baseName: String): String {
+        val sanitized = baseName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9._]"), "")
+        return if (sanitized.contains(".")) sanitized else "com.local.apk.$sanitized"
+    }
+
+    private fun computeMd5(file: File): String {
+        val digest = MessageDigest.getInstance("MD5")
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val read = fis.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
+ * Lightweight pure-JVM binary AndroidManifest.xml (AXML) parser to extract
+ * the real `package` attribute from any APK file on Desktop/JVM without Android SDK.
+ */
+internal object ApkManifestParser {
+    private const val CHUNK_XML = 0x0003
+    private const val CHUNK_STRING_POOL = 0x0001
+    private const val CHUNK_START_ELEMENT = 0x0102
+    private const val TYPE_STRING = 0x03
+
+    fun extractPackageName(apkFile: File): String? = runCatching {
+        ZipFile(apkFile).use { zip ->
+            val entry = zip.getEntry("AndroidManifest.xml") ?: return null
+            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+            parsePackageFromAxml(bytes)
+        }
+    }.getOrNull()
+
+    private fun parsePackageFromAxml(data: ByteArray): String? {
+        if (data.size < 8) return null
+        val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        val rootType = buf.short.toInt() and 0xFFFF
+        val rootHeaderSize = buf.short.toInt() and 0xFFFF
+        if (rootType != CHUNK_XML || rootHeaderSize < 8) return null
+
+        var offset = rootHeaderSize
+        var strings: List<String> = emptyList()
+
+        while (offset + 8 <= data.size) {
+            val chunkType = buf.getShort(offset).toInt() and 0xFFFF
+            val headerSize = buf.getShort(offset + 2).toInt() and 0xFFFF
+            val chunkSize = buf.getInt(offset + 4)
+            if (chunkSize < 8 || offset + chunkSize > data.size) break
+
+            when (chunkType) {
+                CHUNK_STRING_POOL -> {
+                    strings = parseStringPool(data, offset)
+                }
+                CHUNK_START_ELEMENT -> {
+                    if (strings.isNotEmpty() && offset + 36 <= data.size) {
+                        val nameIdx = buf.getInt(offset + 20)
+                        val elemName = strings.getOrNull(nameIdx)
+                        if (elemName == "manifest") {
+                            val attrStart = buf.getShort(offset + 24).toInt() and 0xFFFF
+                            val attrSize = buf.getShort(offset + 26).toInt() and 0xFFFF
+                            val attrCount = buf.getShort(offset + 28).toInt() and 0xFFFF
+                            val attrsBase = offset + headerSize + (attrStart - 20).coerceAtLeast(0)
+                            for (i in 0 until attrCount) {
+                                val aOff = attrsBase + i * attrSize
+                                if (aOff + 20 > offset + chunkSize) break
+                                val attrNameIdx = buf.getInt(aOff + 4)
+                                val rawValIdx = buf.getInt(aOff + 8)
+                                val valType = buf.get(aOff + 15).toInt() and 0xFF
+                                val valData = buf.getInt(aOff + 16)
+                                if (strings.getOrNull(attrNameIdx) == "package") {
+                                    if (rawValIdx >= 0 && rawValIdx < strings.size) {
+                                        return strings[rawValIdx]
+                                    }
+                                    if (valType == TYPE_STRING && valData >= 0 && valData < strings.size) {
+                                        return strings[valData]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            offset += chunkSize
+        }
+        return null
+    }
+
+    private fun parseStringPool(data: ByteArray, chunkOffset: Int): List<String> {
+        val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        val stringCount = buf.getInt(chunkOffset + 8)
+        val flags = buf.getInt(chunkOffset + 16)
+        val stringsStart = buf.getInt(chunkOffset + 20)
+        val isUtf8 = (flags and (1 shl 8)) != 0
+        val offsetsBase = chunkOffset + 28
+        val dataBase = chunkOffset + stringsStart
+        val result = ArrayList<String>(stringCount.coerceAtLeast(0))
+
+        for (i in 0 until stringCount) {
+            val strRelOffset = buf.getInt(offsetsBase + i * 4)
+            var pos = dataBase + strRelOffset
+            if (pos < 0 || pos >= data.size) {
+                result.add("")
+                continue
+            }
+            if (isUtf8) {
+                // Skip UTF-16 char length (1 or 2 bytes)
+                val first = data[pos].toInt() and 0xFF
+                pos += if ((first and 0x80) != 0) 2 else 1
+                // Read UTF-8 byte length (1 or 2 bytes)
+                var byteLen = data[pos].toInt() and 0xFF
+                pos += 1
+                if ((byteLen and 0x80) != 0) {
+                    byteLen = ((byteLen and 0x7F) shl 8) or (data[pos].toInt() and 0xFF)
+                    pos += 1
+                }
+                val safeLen = byteLen.coerceIn(0, (data.size - pos).coerceAtLeast(0))
+                result.add(String(data, pos, safeLen, Charsets.UTF_8))
+            } else {
+                var charLen = buf.getShort(pos).toInt() and 0xFFFF
+                pos += 2
+                if ((charLen and 0x8000) != 0) {
+                    charLen = ((charLen and 0x7FFF) shl 16) or (buf.getShort(pos).toInt() and 0xFFFF)
+                    pos += 2
+                }
+                val byteLen = (charLen * 2).coerceIn(0, (data.size - pos).coerceAtLeast(0))
+                result.add(String(data, pos, byteLen, Charsets.UTF_16LE))
+            }
+        }
+        return result
+    }
+}
+
+/**
+ * Mirrors com.example.shared.base.http.KtorFileServer:
+ * - Installs PartialContent (HTTP Range) & AutoHeadResponse (HTTP HEAD)
+ * - Serves GET /apk/{md5} as application/octet-stream with exact Content-Length
+ * - Dynamically falls back to an available ephemeral port if 18653 is busy
+ */
+class KtorApkHttpServer : ApkHttpServer {
+    private val files = ConcurrentHashMap<String, Pair<File, String>>()
+    private var server: EmbeddedServer<*, *>? = null
+    private var hostIp: String = "127.0.0.1"
+
+    override var port: Int = 18653
+        private set
+
+    override val isRunning: Boolean
+        get() = server != null
+
+    @Synchronized
+    override fun start(localIp: String): Int {
+        hostIp = localIp
+        if (server != null) return port
+
+        val chosenPort = pickAvailablePort(preferred = 18653)
+        val instance = embeddedServer(CIO, port = chosenPort, host = "0.0.0.0") {
+            install(PartialContent)
+            install(AutoHeadResponse)
+            routing {
+                get("/apk/{md5}") {
+                    val md5 = call.parameters["md5"].orEmpty()
+                    val entry = files[md5]
+                    if (entry == null || !entry.first.exists() || !entry.first.isFile) {
+                        call.respond(HttpStatusCode.NotFound, "APK not registered or expired")
+                        return@get
+                    }
+                    val file = entry.first
+                    val content = object : OutgoingContent.ReadChannelContent() {
+                        override val contentType: ContentType = ContentType.Application.OctetStream
+                        override val contentLength: Long = file.length()
+                        override fun readFrom(): ByteReadChannel = file.readChannel()
+                    }
+                    call.respond(content)
+                }
+                get("/health") {
+                    call.respond(HttpStatusCode.OK, "TcastDeck Ktor Server OK")
+                }
+            }
+        }
+        instance.start(wait = false)
+        server = instance
+        port = chosenPort
+        return port
+    }
+
+    private fun pickAvailablePort(preferred: Int): Int {
+        return runCatching {
+            ServerSocket(preferred).use { it.localPort }
+        }.getOrElse {
+            ServerSocket(0).use { it.localPort }
+        }
+    }
+
+    override fun registerApk(md5: String, filePath: String, fileName: String): String {
+        files[md5] = File(filePath) to fileName
+        return "http://$hostIp:$port/apk/$md5"
+    }
+
+    @Synchronized
+    override fun stop() {
+        runCatching { server?.stop(300, 1000) }
+        server = null
+        files.clear()
+    }
+}
