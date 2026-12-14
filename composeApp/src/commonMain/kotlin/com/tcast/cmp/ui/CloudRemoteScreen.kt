@@ -87,6 +87,7 @@ import com.tcast.cmp.platform.PlatformBridge
 import com.tcast.cmp.protocol.CloudRemoteUiState
 import com.tcast.cmp.protocol.CloudSnapshotState
 import com.tcast.cmp.protocol.CloudTvDevice
+import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.theme.AccentIconBadge
 import com.tcast.cmp.theme.DsmgrSegmentedControl
@@ -100,6 +101,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun CloudRemoteScreen(
     cloudState: CloudRemoteUiState,
+    hapticFeedbackEnabled: Boolean,
     isWide: Boolean,
     onLoginWithPassword: (phone: String, password: String) -> Unit,
     onImportManualSession: (accountId: String, token: String, refreshToken: String) -> Unit,
@@ -129,6 +131,7 @@ fun CloudRemoteScreen(
     } else {
         CloudLoggedInView(
             cloudState = cloudState,
+            hapticFeedbackEnabled = hapticFeedbackEnabled,
             isWide = isWide,
             onRefreshSession = onRefreshSession,
             onLogout = onLogout,
@@ -465,6 +468,7 @@ private fun CloudCapabilityInfoCard() {
 @Composable
 private fun CloudLoggedInView(
     cloudState: CloudRemoteUiState,
+    hapticFeedbackEnabled: Boolean,
     isWide: Boolean,
     onRefreshSession: () -> Unit,
     onLogout: () -> Unit,
@@ -486,6 +490,11 @@ private fun CloudLoggedInView(
     var pendingRemoveDevice by remember { mutableStateOf<CloudTvDevice?>(null) }
 
     val session = cloudState.session ?: return
+    val triggerHaptic: (HapticKind) -> Unit = { kind ->
+        if (hapticFeedbackEnabled) {
+            PlatformBridge.performHaptic(kind)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Box(
@@ -532,15 +541,24 @@ private fun CloudLoggedInView(
                                 CloudActionsCard(
                                     device = cloudState.selectedDevice,
                                     isOperating = cloudState.isOperating,
-                                    onRequestPowerOff = { showPowerOffConfirm = true },
-                                    onRemotePlayUrl = onRemotePlayUrl
+                                    onRequestPowerOff = {
+                                        triggerHaptic(HapticKind.Click)
+                                        showPowerOffConfirm = true
+                                    },
+                                    onRemotePlayUrl = {
+                                        triggerHaptic(HapticKind.Click)
+                                        onRemotePlayUrl(it)
+                                    }
                                 )
                             }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                                 SnapshotPreviewCard(
                                     device = cloudState.selectedDevice,
                                     snapshotState = cloudState.snapshotState,
-                                    onCaptureSnapshot = onCaptureSnapshot,
+                                    onCaptureSnapshot = {
+                                        triggerHaptic(HapticKind.Click)
+                                        onCaptureSnapshot()
+                                    },
                                     onOpenUrl = onOpenUrl
                                 )
                             }
@@ -559,7 +577,10 @@ private fun CloudLoggedInView(
                         SnapshotPreviewCard(
                             device = cloudState.selectedDevice,
                             snapshotState = cloudState.snapshotState,
-                            onCaptureSnapshot = onCaptureSnapshot,
+                            onCaptureSnapshot = {
+                                triggerHaptic(HapticKind.Click)
+                                onCaptureSnapshot()
+                            },
                             onOpenUrl = onOpenUrl
                         )
                     }
@@ -567,8 +588,14 @@ private fun CloudLoggedInView(
                         CloudActionsCard(
                             device = cloudState.selectedDevice,
                             isOperating = cloudState.isOperating,
-                            onRequestPowerOff = { showPowerOffConfirm = true },
-                            onRemotePlayUrl = onRemotePlayUrl
+                            onRequestPowerOff = {
+                                triggerHaptic(HapticKind.Click)
+                                showPowerOffConfirm = true
+                            },
+                            onRemotePlayUrl = {
+                                triggerHaptic(HapticKind.Click)
+                                onRemotePlayUrl(it)
+                            }
                         )
                     }
                 }
@@ -607,6 +634,7 @@ private fun CloudLoggedInView(
                 Button(
                     onClick = {
                         showPowerOffConfirm = false
+                        triggerHaptic(HapticKind.Strong)
                         onRemotePowerOff()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = TcastThemeTokens.colors.semanticRed)

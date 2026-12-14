@@ -1,6 +1,9 @@
 package com.tcast.cmp.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,26 +60,37 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tcast.cmp.platform.PlatformBridge
 import com.tcast.cmp.protocol.ConnectionState
+import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.QuickShortcut
 import com.tcast.cmp.protocol.RemoteKey
 import com.tcast.cmp.protocol.TcastUiState
@@ -86,8 +100,12 @@ import com.tcast.cmp.theme.StatusPill
 import com.tcast.cmp.theme.TcastRadii
 import com.tcast.cmp.theme.TcastThemeTokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.hypot
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -107,6 +125,25 @@ fun RemoteScreen(
     var modeIndex by rememberSaveable { mutableStateOf(0) } // 0 = 方向轮盘, 1 = 触控手势板
     var inputText by rememberSaveable { mutableStateOf("") }
     val isConnected = state.connectionState is ConnectionState.Connected
+    val hapticEnabled = state.settings.hapticFeedbackEnabled
+
+    val triggerKey: (RemoteKey) -> Unit = { key ->
+        if (hapticEnabled) {
+            val kind = when (key) {
+                RemoteKey.Up, RemoteKey.Down, RemoteKey.Left, RemoteKey.Right -> HapticKind.Light
+                RemoteKey.Power -> HapticKind.Strong
+                else -> HapticKind.Click
+            }
+            PlatformBridge.performHaptic(kind)
+        }
+        onSendKey(key)
+    }
+    val triggerShortcut: (QuickShortcut) -> Unit = { shortcut ->
+        if (hapticEnabled) {
+            PlatformBridge.performHaptic(HapticKind.Light)
+        }
+        onSendShortcut(shortcut)
+    }
 
     LaunchedEffect(modeIndex) {
         onTouchpadModeChanged(modeIndex == 1)
@@ -157,7 +194,7 @@ fun RemoteScreen(
                 RemoteCoreCard(
                     modeIndex = modeIndex,
                     onModeChange = { modeIndex = it },
-                    onSendKey = onSendKey,
+                    onSendKey = triggerKey,
                     modifier = Modifier.weight(1.1f)
                 )
                 Column(
@@ -169,14 +206,14 @@ fun RemoteScreen(
                         onTextChange = { inputText = it },
                         onSubmit = submitText
                     )
-                    QuickShortcutsCard(onSendShortcut = onSendShortcut)
+                    QuickShortcutsCard(onSendShortcut = triggerShortcut)
                 }
             }
         } else {
             RemoteCoreCard(
                 modeIndex = modeIndex,
                 onModeChange = { modeIndex = it },
-                onSendKey = onSendKey,
+                onSendKey = triggerKey,
                 modifier = Modifier.fillMaxWidth()
             )
             TextInputCard(
@@ -184,7 +221,7 @@ fun RemoteScreen(
                 onTextChange = { inputText = it },
                 onSubmit = submitText
             )
-            QuickShortcutsCard(onSendShortcut = onSendShortcut)
+            QuickShortcutsCard(onSendShortcut = triggerShortcut)
         }
     }
 
@@ -333,65 +370,183 @@ private fun RemoteCoreCard(
 @Composable
 private fun DpadWheel(onSendKey: (RemoteKey) -> Unit) {
     val ext = TcastThemeTokens.colors
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val currentOnSendKey by rememberUpdatedState(onSendKey)
+    var pressedKey by remember { mutableStateOf<RemoteKey?>(null) }
+
+    val wheelDiameter = 240.dp
+    val okVisualDiameter = 86.dp
+    val okHitRadiusPx = remember(density) { with(density) { 46.dp.toPx() } }
+    val dividerStartInsetPx = remember(density) { with(density) { 4.dp.toPx() } }
+    val dividerOuterInsetPx = remember(density) { with(density) { 10.dp.toPx() } }
+    val dividerStrokePx = remember(density) { with(density) { 1.dp.toPx() } }
+    val rimHighlightStrokePx = remember(density) { with(density) { 2.5.dp.toPx() } }
+
+    val okScale by animateFloatAsState(
+        targetValue = if (pressedKey == RemoteKey.Ok) 0.94f else 1f,
+        animationSpec = tween(durationMillis = 80)
+    )
+
+    fun hitTestKey(offset: Offset, size: IntSize): RemoteKey? {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val outerRadius = minOf(size.width, size.height) / 2f
+        val dx = offset.x - cx
+        val dy = offset.y - cy
+        val r = hypot(dx, dy)
+        if (r > outerRadius) return null
+        if (r <= okHitRadiusPx) return RemoteKey.Ok
+        return if (abs(dy) >= abs(dx)) {
+            if (dy < 0f) RemoteKey.Up else RemoteKey.Down
+        } else {
+            if (dx < 0f) RemoteKey.Left else RemoteKey.Right
+        }
+    }
+
     Box(
         modifier = Modifier
-            .size(220.dp)
+            .size(wheelDiameter)
+            .semantics { contentDescription = "方向轮盘与确认键" }
             .clip(CircleShape)
             .background(ext.subtleSurface)
-            .border(1.dp, ext.cardBorder, CircleShape),
+            .border(1.dp, ext.cardBorder, CircleShape)
+            .pointerInput(okHitRadiusPx) {
+                detectTapGestures(
+                    onPress = { offset ->
+                        val key = hitTestKey(offset, size) ?: return@detectTapGestures
+                        pressedKey = key
+                        var repeated = false
+                        val repeatJob = if (key != RemoteKey.Ok) {
+                            scope.launch {
+                                delay(380L)
+                                while (isActive) {
+                                    repeated = true
+                                    currentOnSendKey(key)
+                                    delay(135L)
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        val released = try {
+                            tryAwaitRelease()
+                        } finally {
+                            repeatJob?.cancel()
+                            pressedKey = null
+                        }
+                        if (released && !repeated) {
+                            currentOnSendKey(key)
+                        }
+                    }
+                )
+            },
         contentAlignment = Alignment.Center
     ) {
-        Box(
+        // Full 90-degree quadrant dividers & active sector highlight
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val outerR = minOf(size.width, size.height) / 2f
+            val innerR = okHitRadiusPx.coerceAtMost(outerR * 0.55f)
+
+            val sectorStartAngle = when (pressedKey) {
+                RemoteKey.Right -> -45f
+                RemoteKey.Down -> 45f
+                RemoteKey.Left -> 135f
+                RemoteKey.Up -> 225f
+                else -> null
+            }
+            if (sectorStartAngle != null) {
+                val ringWidth = (outerR - innerR).coerceAtLeast(1f)
+                val midR = innerR + ringWidth / 2f
+                drawArc(
+                    color = ext.primaryBlue.copy(alpha = 0.16f),
+                    startAngle = sectorStartAngle,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(cx - midR, cy - midR),
+                    size = Size(midR * 2f, midR * 2f),
+                    style = Stroke(width = ringWidth, cap = StrokeCap.Butt)
+                )
+                val rimR = outerR - rimHighlightStrokePx / 2f
+                drawArc(
+                    color = ext.primaryBlue.copy(alpha = 0.55f),
+                    startAngle = sectorStartAngle,
+                    sweepAngle = 90f,
+                    useCenter = false,
+                    topLeft = Offset(cx - rimR, cy - rimR),
+                    size = Size(rimR * 2f, rimR * 2f),
+                    style = Stroke(width = rimHighlightStrokePx, cap = StrokeCap.Butt)
+                )
+            }
+
+            // Diagonal 45-degree quadrant separators
+            val diag = 0.70710677f
+            val rStart = innerR + dividerStartInsetPx
+            val rEnd = (outerR - dividerOuterInsetPx).coerceAtLeast(rStart)
+            val dividerColor = ext.cardBorder.copy(alpha = 0.7f)
+            val dirs = listOf(1f to 1f, -1f to 1f, -1f to -1f, 1f to -1f)
+            for ((sx, sy) in dirs) {
+                drawLine(
+                    color = dividerColor,
+                    start = Offset(cx + sx * diag * rStart, cy + sy * diag * rStart),
+                    end = Offset(cx + sx * diag * rEnd, cy + sy * diag * rEnd),
+                    strokeWidth = dividerStrokePx,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+
+        // Direction icons centered inside each 90-degree ring sector
+        Icon(
+            imageVector = Icons.Rounded.KeyboardArrowUp,
+            contentDescription = "上",
+            tint = if (pressedKey == RemoteKey.Up) ext.primaryBlue else ext.textPrimary,
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 12.dp)
-                .size(54.dp)
-                .clip(CircleShape)
-                .clickable { onSendKey(RemoteKey.Up) },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.KeyboardArrowUp, "上", tint = ext.textPrimary, modifier = Modifier.size(30.dp))
-        }
-        Box(
+                .padding(top = 21.dp)
+                .size(32.dp)
+        )
+        Icon(
+            imageVector = Icons.Rounded.KeyboardArrowDown,
+            contentDescription = "下",
+            tint = if (pressedKey == RemoteKey.Down) ext.primaryBlue else ext.textPrimary,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 12.dp)
-                .size(54.dp)
-                .clip(CircleShape)
-                .clickable { onSendKey(RemoteKey.Down) },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.KeyboardArrowDown, "下", tint = ext.textPrimary, modifier = Modifier.size(30.dp))
-        }
-        Box(
+                .padding(bottom = 21.dp)
+                .size(32.dp)
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+            contentDescription = "左",
+            tint = if (pressedKey == RemoteKey.Left) ext.primaryBlue else ext.textPrimary,
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 12.dp)
-                .size(54.dp)
-                .clip(CircleShape)
-                .clickable { onSendKey(RemoteKey.Left) },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "左", tint = ext.textPrimary, modifier = Modifier.size(30.dp))
-        }
-        Box(
+                .padding(start = 21.dp)
+                .size(32.dp)
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = "右",
+            tint = if (pressedKey == RemoteKey.Right) ext.primaryBlue else ext.textPrimary,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 12.dp)
-                .size(54.dp)
-                .clip(CircleShape)
-                .clickable { onSendKey(RemoteKey.Right) },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "右", tint = ext.textPrimary, modifier = Modifier.size(30.dp))
-        }
+                .padding(end = 21.dp)
+                .size(32.dp)
+        )
+
+        // Center OK button with scale feedback and clean ring border
         Surface(
             modifier = Modifier
-                .size(82.dp)
-                .clip(CircleShape)
-                .clickable { onSendKey(RemoteKey.Ok) },
+                .size(okVisualDiameter)
+                .graphicsLayer {
+                    scaleX = okScale
+                    scaleY = okScale
+                },
             shape = CircleShape,
-            color = ext.primaryBlue
+            color = if (pressedKey == RemoteKey.Ok) ext.primaryBlue.copy(alpha = 0.88f) else ext.primaryBlue,
+            border = BorderStroke(3.dp, ext.cardSurface)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text("OK", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)

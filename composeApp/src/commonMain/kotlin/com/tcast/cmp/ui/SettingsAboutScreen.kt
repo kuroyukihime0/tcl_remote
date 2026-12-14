@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -69,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tcast.cmp.AppBuildInfo
 import com.tcast.cmp.platform.PlatformBridge
+import com.tcast.cmp.protocol.HapticKind
 import com.tcast.cmp.protocol.TcastUiState
 import com.tcast.cmp.protocol.ThemeMode
 import com.tcast.cmp.protocol.UpdateCheckState
@@ -87,6 +89,7 @@ fun SettingsAboutScreen(
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetAutoScanOnLaunch: (Boolean) -> Unit,
     onSetAutoReconnectRemembered: (Boolean) -> Unit,
+    onSetHapticFeedbackEnabled: (Boolean) -> Unit,
     onSetCustomDeviceName: (String) -> Unit,
     onForgetRemembered: () -> Unit,
     onOpenDeviceCenter: () -> Unit,
@@ -132,6 +135,10 @@ fun SettingsAboutScreen(
                                     currentMode = state.settings.themeMode,
                                     onSelectMode = onSetThemeMode
                                 )
+                                InteractionFeedbackCard(
+                                    hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
+                                    onSetHapticFeedbackEnabled = onSetHapticFeedbackEnabled
+                                )
                                 NetworkOverviewCard(
                                     state = state,
                                     onOpenDeviceCenter = onOpenDeviceCenter
@@ -156,6 +163,12 @@ fun SettingsAboutScreen(
                         AppearanceCard(
                             currentMode = state.settings.themeMode,
                             onSelectMode = onSetThemeMode
+                        )
+                    }
+                    item {
+                        InteractionFeedbackCard(
+                            hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
+                            onSetHapticFeedbackEnabled = onSetHapticFeedbackEnabled
                         )
                     }
                     item {
@@ -235,6 +248,38 @@ private fun AppearanceCard(
             selectedIndex = ThemeMode.entries.indexOf(currentMode).coerceAtLeast(0),
             onSelect = { idx -> onSelectMode(ThemeMode.entries[idx]) },
             modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun InteractionFeedbackCard(
+    hapticFeedbackEnabled: Boolean,
+    onSetHapticFeedbackEnabled: (Boolean) -> Unit
+) {
+    val ext = TcastThemeTokens.colors
+    SoftCard(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader(
+            icon = Icons.Rounded.Vibration,
+            tint = ext.semanticViolet,
+            title = "遥控与触觉反馈",
+            subtitle = "方向轮盘、触控手势与遥控按键的操作反馈"
+        )
+        Spacer(Modifier.height(14.dp))
+        SettingSwitchRow(
+            title = "遥控按键震动反馈",
+            subtitle = if (PlatformBridge.isDesktop) {
+                "按下方向轮盘与遥控按键时触发震动反馈（移动端生效）"
+            } else {
+                "按下方向轮盘、触控手势与遥控器按键时提供触觉震动反馈"
+            },
+            checked = hapticFeedbackEnabled,
+            onCheckedChange = { enabled ->
+                onSetHapticFeedbackEnabled(enabled)
+                if (enabled) {
+                    PlatformBridge.performHaptic(HapticKind.Click)
+                }
+            }
         )
     }
 }

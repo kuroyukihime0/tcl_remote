@@ -16,6 +16,7 @@ import com.tcast.cmp.platform.AndroidPlatformHooks
 import com.tcast.cmp.platform.JvmTcastCore
 import com.tcast.cmp.protocol.LocalApkItem
 import java.io.File
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.UUID
 import kotlin.concurrent.thread
@@ -76,6 +77,7 @@ class MainActivity : ComponentActivity() {
         }
 
         AndroidPlatformHooks.appContext = applicationContext
+        AndroidPlatformHooks.hapticViewRef = WeakReference(window.decorView)
         val pickerAction: ((LocalApkItem?) -> Unit) -> Unit = { callback ->
             pendingApkCallback = callback
             openApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
@@ -106,6 +108,9 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if (AndroidPlatformHooks.apkPickerLauncher === registeredPickerAction) {
             AndroidPlatformHooks.apkPickerLauncher = null
+        }
+        if (AndroidPlatformHooks.hapticViewRef?.get() === window.decorView) {
+            AndroidPlatformHooks.hapticViewRef = null
         }
         registeredPickerAction = null
         super.onDestroy()

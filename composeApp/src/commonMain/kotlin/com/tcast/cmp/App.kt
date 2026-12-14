@@ -71,6 +71,7 @@ import com.tcast.cmp.ui.RemoteScreen
 import com.tcast.cmp.ui.SettingsAboutScreen
 import com.tcast.cmp.ui.TerminalScreen
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @Composable
 fun App(
@@ -243,7 +244,18 @@ fun App(
                         FloatingBottomDock(
                             items = navItems,
                             selectedIndex = pagerState.currentPage,
-                            onSelect = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } }
+                            onSelect = { idx ->
+                                val current = pagerState.currentPage
+                                if (idx != current) {
+                                    scope.launch {
+                                        if (abs(idx - current) == 1) {
+                                            pagerState.animateScrollToPage(idx)
+                                        } else {
+                                            pagerState.scrollToPage(idx)
+                                        }
+                                    }
+                                }
+                            }
                         )
                     }
 
@@ -370,6 +382,7 @@ private fun MainTabContent(
             )
             1 -> CloudRemoteScreen(
                 cloudState = state.cloud,
+                hapticFeedbackEnabled = state.settings.hapticFeedbackEnabled,
                 isWide = isWide,
                 onLoginWithPassword = { phone, pwd -> controller.cloudLoginWithPassword(phone, pwd) },
                 onImportManualSession = { id, tok, ref -> controller.cloudImportManualSession(id, tok, ref) },
@@ -404,6 +417,7 @@ private fun MainTabContent(
                 onSetThemeMode = { controller.setThemeMode(it) },
                 onSetAutoScanOnLaunch = { controller.setAutoScanOnLaunch(it) },
                 onSetAutoReconnectRemembered = { controller.setAutoReconnectRemembered(it) },
+                onSetHapticFeedbackEnabled = { controller.setHapticFeedbackEnabled(it) },
                 onSetCustomDeviceName = { controller.setCustomDeviceName(it) },
                 onForgetRemembered = { controller.forgetRememberedDevice() },
                 onOpenDeviceCenter = onOpenDeviceCenter,
