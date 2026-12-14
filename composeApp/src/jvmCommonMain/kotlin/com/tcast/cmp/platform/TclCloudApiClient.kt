@@ -3,6 +3,7 @@ package com.tcast.cmp.platform
 import com.tcast.cmp.protocol.CloudFamilyInfo
 import com.tcast.cmp.protocol.CloudFamilyMember
 import com.tcast.cmp.protocol.CloudInviteCode
+import com.tcast.cmp.protocol.CloudTokenExpiredException
 import com.tcast.cmp.protocol.CloudTvDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import kotlinx.coroutines.Dispatchers
@@ -10,14 +11,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.security.KeyFactory
@@ -32,8 +31,6 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
-
-class CloudTokenExpiredException(message: String) : Exception(message)
 
 /**
  * Pure JVM/Android implementation of the official TCL Honghu Account API (`ch.account.tcl.com`)
@@ -59,12 +56,21 @@ object TclCloudApiClient {
     private const val ALGORITHM = "TCL1-HMAC-SHA256"
     private const val DEFAULT_SIGNED_HEADERS = "xtcl-nonce;xtcl-timestamp;"
     private const val AES_KEY_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+    private const val PUBLIC_KEY_TTL_MS = 30L * 60L * 1000L
+    private const val MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 
     private val json = Json { ignoreUnknownKeys = true }
     private val secureRandom = SecureRandom()
+    private val publicKeyLock = Any()
 
     @Volatile
     private var cachedRsaPublicKey: String? = null
+
+    @Volatile
+    private var cachedRsaPublicKeyAtMs: Long = 0L
+
+    @Volatile
+    private var cachedVideoResource: Map<String, String>? = null
 
     // -------------------------------------------------------------------------
     // 1. TCL Honghu Account API (https://ch.account.tcl.com)
@@ -87,9 +93,9 @@ object TclCloudApiClient {
                 put("areaCode", "+86")
             }.toString()
 
-            val respJson = executeAccountRequest(
+            val respJson = executeAccountRequestWithKeyRetry(
                 method = "POST",
-                path = "/identify/login",
+                pathAndQuery = "/identify/login",
                 plainJsonBody = payload,
                 authToken = null,
                 clientDeviceId = clientDeviceId,
@@ -109,17 +115,17 @@ object TclCloudApiClient {
                 put("refreshToken", session.refreshToken)
             }.toString()
 
-            val respJson = executeAccountRequest(
+            val respJson = executeAccountRequestWithKeyRetry(
                 method = "POST",
-                path = "/auth/refreshToken",
+                pathAndQuery = "/auth/refreshToken",
                 plainJsonBody = payload,
                 authToken = null,
                 clientDeviceId = clientDeviceId,
                 encryptBody = true
             )
-            val data = respJson["data"]?.jsonObject ?: error("刷新 Token 响应为空")
-            val newToken = data["token"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val newRefresh = data["refreshToken"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val data = respJson.objOrNull("data") ?: error("刷新 Token 响应为空")
+            val newToken = data.strOrNull("token").orEmpty()
+            val newRefresh = data.strOrNull("refreshToken").orEmpty()
             require(newToken.isNotBlank()) { "服务端未返回新的 AccessToken" }
             session.copy(
                 token = newToken,
@@ -136,20 +142,18 @@ object TclCloudApiClient {
         runCatching {
             val respJson = executeAccountRequest(
                 method = "GET",
-                path = "/user/getUserInfo",
+                pathAndQuery = "/user/getUserInfo",
                 plainJsonBody = null,
                 authToken = session.token,
                 clientDeviceId = clientDeviceId,
                 encryptBody = false
             )
-            val data = respJson["data"]?.jsonObject ?: error("用户信息响应为空")
+            val data = respJson.objOrNull("data") ?: error("用户信息响应为空")
             session.copy(
-                accountId = data["accountId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: session.accountId,
-                nickname = data["nickname"]?.jsonPrimitive?.contentOrNull ?: session.nickname,
-                avatar = data["avatar"]?.jsonPrimitive?.contentOrNull ?: session.avatar,
-                phone = data["phone"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: session.phone
+                accountId = data.strOrNull("accountId")?.takeIf { it.isNotBlank() } ?: session.accountId,
+                nickname = data.strOrNull("nickname") ?: session.nickname,
+                avatar = data.strOrNull("avatar") ?: session.avatar,
+                phone = data.strOrNull("phone")?.takeIf { it.isNotBlank() } ?: session.phone
             )
         }
     }
@@ -161,7 +165,7 @@ object TclCloudApiClient {
         runCatching {
             executeAccountRequest(
                 method = "POST",
-                path = "/identify/account/logout",
+                pathAndQuery = "/identify/account/logout",
                 plainJsonBody = null,
                 authToken = session.token,
                 clientDeviceId = clientDeviceId,
@@ -174,14 +178,15 @@ object TclCloudApiClient {
     suspend fun reportEquipment(
         session: TclAccountSession,
         clientDeviceId: String,
-        deviceModel: String
+        deviceModel: String,
+        systemVersion: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val body = buildJsonObject {
                 put("model", "android")
                 put("appVer", OFFICIAL_APP_VERSION)
                 put("phoneModel", deviceModel.ifBlank { "Android" })
-                put("sysVer", System.getProperty("os.version").orEmpty().ifBlank { "14" })
+                put("sysVer", systemVersion.ifBlank { "Android 14" })
                 put("equipmentId", clientDeviceId)
                 put("huanId", session.accountId)
             }.toString()
@@ -191,7 +196,8 @@ object TclCloudApiClient {
                 method = "POST",
                 pathAndQuery = "/tcast/equipment/v1/reportEquipmentId",
                 jsonBody = body,
-                extraHeaders = extraHeaders
+                extraHeaders = extraHeaders,
+                session = session
             )
             Unit
         }
@@ -270,13 +276,13 @@ object TclCloudApiClient {
         runCatching {
             val param = mapOf("familyId" to familyId)
             val resp = executeFamilyPost("/tcast/family/v1/invitation", param, session, clientDeviceId, deviceModel)
-            val data = resp["data"]?.jsonObject ?: error("服务端未返回邀请码")
-            val code = data["code"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val data = resp.objOrNull("data") ?: error("服务端未返回邀请码")
+            val code = data.strOrNull("code").orEmpty()
             require(code.isNotBlank()) { "邀请码为空" }
             CloudInviteCode(
                 code = code,
-                expiredIn = data["expiredIn"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                webViewUrl = data["webViewUrl"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                expiredIn = data.strOrNull("expiredIn").orEmpty(),
+                webViewUrl = data.strOrNull("webViewUrl").orEmpty()
             )
         }
     }
@@ -348,13 +354,14 @@ object TclCloudApiClient {
         runCatching {
             val param = mapOf("deviceId" to tvDeviceId)
             val resp = executeFamilyPost("/tcast/family/v1/getSnapshot", param, session, clientDeviceId, deviceModel)
-            val url = resp["data"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val url = resp.strOrNull("data")?.trim().orEmpty()
             url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
         }
     }
 
     /**
      * actionType = "004": Remote VOD / video URL push playback.
+     * Matches official DetailPageViewModel: requires valid player metadata from `/tcast/v1/videoresource`.
      */
     suspend fun remotePlayUrl(
         session: TclAccountSession,
@@ -369,20 +376,22 @@ object TclCloudApiClient {
                 "请输入以 http:// 或 https:// 开头的视频地址"
             }
 
-            // Query official player mapping config (fallback to sourceId=9 if unavailable)
-            val defaultPlayer = runCatching { fetchDefaultVideoResource() }.getOrNull()
-            val sourceIdStr = defaultPlayer?.get("sourceId").orEmpty().ifBlank { "9" }
+            val defaultPlayer = cachedVideoResource ?: fetchDefaultVideoResource(session)?.also {
+                cachedVideoResource = it
+            } ?: error("无法获取电视播放器映射配置 (/tcast/v1/videoresource)，请稍后重试")
+
+            val sourceIdStr = defaultPlayer["sourceId"].orEmpty().ifBlank { "9" }
             val sourceIdNum = sourceIdStr.toIntOrNull() ?: 9
 
             val actionMap = mapOf(
-                "action" to defaultPlayer?.get("action").orEmpty(),
-                "apkURL" to defaultPlayer?.get("apkurl").orEmpty(),
-                "className" to defaultPlayer?.get("classname").orEmpty(),
+                "action" to defaultPlayer["action"].orEmpty(),
+                "apkURL" to defaultPlayer["apkurl"].orEmpty(),
+                "className" to defaultPlayer["classname"].orEmpty(),
                 "cmd" to "224",
                 "link" to cleanUrl,
-                "packageName" to defaultPlayer?.get("packgename").orEmpty(),
-                "playerName" to defaultPlayer?.get("playername").orEmpty(),
-                "runtype" to defaultPlayer?.get("runtype").orEmpty(),
+                "packageName" to defaultPlayer["packgename"].orEmpty(),
+                "playerName" to defaultPlayer["playername"].orEmpty(),
+                "runtype" to defaultPlayer["runtype"].orEmpty(),
                 "sourceId" to sourceIdStr
             )
             val actionParamsStr = jsonStringWithDict(actionMap)
@@ -412,7 +421,25 @@ object TclCloudApiClient {
                 if (code !in 200..299) {
                     error("下载图片失败 (HTTP $code)")
                 }
-                conn.inputStream.use { it.readBytes() }
+                val contentLen = conn.contentLengthLong
+                if (contentLen > MAX_DOWNLOAD_BYTES) {
+                    error("图片体积超出限制 (${contentLen / (1024 * 1024)} MB)")
+                }
+                conn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > MAX_DOWNLOAD_BYTES) {
+                            error("图片体积超出 10 MB 限制")
+                        }
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                }
             } finally {
                 conn.disconnect()
             }
@@ -423,25 +450,26 @@ object TclCloudApiClient {
     // Internal HTTP, Encryption, and Double-Layer Signing Helpers
     // -------------------------------------------------------------------------
 
-    private fun fetchDefaultVideoResource(): Map<String, String>? {
+    private fun fetchDefaultVideoResource(session: TclAccountSession): Map<String, String>? {
         val raw = executeTcastGatewayRequest(
             method = "GET",
             pathAndQuery = "/tcast/v1/videoresource",
             jsonBody = null,
-            extraHeaders = emptyMap()
+            extraHeaders = emptyMap(),
+            session = session
         )
-        val obj = json.parseToJsonElement(raw).jsonObject
-        val arr = obj["data"] as? JsonArray ?: return null
+        val obj = parseJsonObj(raw, "播放器映射接口")
+        val arr = obj.arrOrNull("data") ?: return null
         val parsed = arr.mapNotNull { el ->
             val item = el as? JsonObject ?: return@mapNotNull null
             mapOf(
-                "sourceId" to item["sourceId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                "runtype" to item["runtype"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                "playername" to item["playername"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                "apkurl" to item["apkurl"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                "packgename" to item["packgename"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                "classname" to item["classname"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                "action" to item["action"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                "sourceId" to item.strOrNull("sourceId").orEmpty(),
+                "runtype" to item.strOrNull("runtype").orEmpty(),
+                "playername" to item.strOrNull("playername").orEmpty(),
+                "apkurl" to item.strOrNull("apkurl").orEmpty(),
+                "packgename" to item.strOrNull("packgename").orEmpty(),
+                "classname" to item.strOrNull("classname").orEmpty(),
+                "action" to item.strOrNull("action").orEmpty()
             )
         }
         return parsed.firstOrNull { it["sourceId"] == "9" } ?: parsed.firstOrNull()
@@ -488,13 +516,15 @@ object TclCloudApiClient {
             method = "POST",
             pathAndQuery = path,
             jsonBody = bodyStr,
-            extraHeaders = familyHeaders
+            extraHeaders = familyHeaders,
+            session = session
         )
 
-        val respObj = json.parseToJsonElement(respRaw).jsonObject
-        val errorCode = respObj["errorcode"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        if (errorCode != "0") {
-            val errMsg = respObj["errormsg"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val respObj = parseJsonObj(respRaw, "家庭远控接口")
+        val errorCode = respObj.strOrNull("errorcode").orEmpty()
+        // Matches official RemoteBindViewModel: null/empty or "0" means success
+        if (errorCode.isNotEmpty() && errorCode != "0") {
+            val errMsg = respObj.strOrNull("errormsg").orEmpty()
                 .ifBlank { "业务接口异常 ($errorCode)" }
             if (isAuthFailure(errorCode, errMsg)) {
                 throw CloudTokenExpiredException(errMsg)
@@ -508,7 +538,8 @@ object TclCloudApiClient {
         method: String,
         pathAndQuery: String,
         jsonBody: String?,
-        extraHeaders: Map<String, String>
+        extraHeaders: Map<String, String>,
+        session: TclAccountSession? = null
     ): String {
         val qIdx = pathAndQuery.indexOf('?')
         val path = if (qIdx >= 0) pathAndQuery.substring(0, qIdx) else pathAndQuery
@@ -516,6 +547,10 @@ object TclCloudApiClient {
 
         val headers = LinkedHashMap<String, String>()
         headers["Content-Type"] = "application/json"
+        if (session != null && session.accountId.isNotBlank() && session.token.isNotBlank()) {
+            headers["user-id"] = session.accountId
+            headers["user-token"] = session.token
+        }
         headers.putAll(
             buildTclSignHeaders(
                 appId = SIGN_APP_ID,
@@ -532,25 +567,48 @@ object TclCloudApiClient {
             method = method,
             fullUrl = "$TCAST_BASE_URL$pathAndQuery",
             headers = headers,
-            body = jsonBody
+            body = jsonBody,
+            followRedirects = false
         )
         if (status == 401) {
             throw CloudTokenExpiredException("登录凭证已过期 (HTTP 401)")
         }
         if (status !in 200..299) {
-            error("远控网关异常 (HTTP $status): ${respBody.take(160)}")
+            error("远控网关异常 (HTTP $status)")
         }
         return respBody
     }
 
-    private fun executeAccountRequest(
+    private class RsaDecryptRetryException(message: String) : Exception(message)
+
+    private fun executeAccountRequestWithKeyRetry(
         method: String,
-        path: String,
+        pathAndQuery: String,
         plainJsonBody: String?,
         authToken: String?,
         clientDeviceId: String,
         encryptBody: Boolean
     ): JsonObject {
+        return try {
+            executeAccountRequest(method, pathAndQuery, plainJsonBody, authToken, clientDeviceId, encryptBody)
+        } catch (_: RsaDecryptRetryException) {
+            invalidateRsaPublicKey()
+            executeAccountRequest(method, pathAndQuery, plainJsonBody, authToken, clientDeviceId, encryptBody)
+        }
+    }
+
+    private fun executeAccountRequest(
+        method: String,
+        pathAndQuery: String,
+        plainJsonBody: String?,
+        authToken: String?,
+        clientDeviceId: String,
+        encryptBody: Boolean
+    ): JsonObject {
+        val qIdx = pathAndQuery.indexOf('?')
+        val path = if (qIdx >= 0) pathAndQuery.substring(0, qIdx) else pathAndQuery
+        val query = if (qIdx >= 0) pathAndQuery.substring(qIdx + 1) else ""
+
         var aesKey: String? = null
         var bodyToSend: String? = plainJsonBody
         var contentType = "application/json;charset=UTF-8"
@@ -581,7 +639,7 @@ object TclCloudApiClient {
                 appSecret = ACCOUNT_APP_SECRET,
                 method = method,
                 encodedPath = path,
-                encodedQuery = "",
+                encodedQuery = query,
                 bodyStr = bodyToSend.orEmpty()
             )
         )
@@ -591,22 +649,28 @@ object TclCloudApiClient {
         headers["X-Tenant-ID"] = ACCOUNT_TENANT_ID
         headers["deviceId"] = clientDeviceId
         if (!authToken.isNullOrBlank()) {
-            // Raw JWT without "Bearer " prefix (matches AccountHeaderInterceptor & LoginRegisterService)
+            // Raw JWT without "Bearer " prefix
             headers["Authorization"] = authToken
         }
 
         val (status, rawResp) = sendHttp(
             method = method,
-            fullUrl = "$ACCOUNT_BASE_URL$path",
+            fullUrl = "$ACCOUNT_BASE_URL$pathAndQuery",
             headers = headers,
-            body = bodyToSend
+            body = bodyToSend,
+            followRedirects = false
         )
 
         var decodedResp = rawResp
-        if (status in 200..299 && aesKey != null && rawResp.isNotBlank()) {
-            val decrypted = runCatching { aesCbcDecrypt(rawResp.trim(), aesKey, ACCOUNT_AES_IV) }.getOrNull()
-            if (!decrypted.isNullOrBlank() && decrypted.trimStart().startsWith("{")) {
-                decodedResp = decrypted
+        if (aesKey != null && rawResp.isNotBlank()) {
+            val trimmedRaw = rawResp.trim()
+            if (!trimmedRaw.startsWith("{")) {
+                val decrypted = runCatching { aesCbcDecrypt(trimmedRaw, aesKey, ACCOUNT_AES_IV) }.getOrNull()
+                if (!decrypted.isNullOrBlank() && decrypted.trimStart().startsWith("{")) {
+                    decodedResp = decrypted
+                } else if (status in 200..299) {
+                    throw RsaDecryptRetryException("账号接口加密响应解密失败，可能公钥已轮换")
+                }
             }
         }
 
@@ -614,56 +678,82 @@ object TclCloudApiClient {
             throw CloudTokenExpiredException("账号登录已过期 (HTTP 401)")
         }
         if (status !in 200..299) {
-            error("TCL 账号服务异常 (HTTP $status): ${decodedResp.take(180)}")
+            error("TCL 账号服务异常 (HTTP $status)")
         }
 
-        val respObj = json.parseToJsonElement(decodedResp).jsonObject
-        val errorCode = respObj["errorCode"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val respObj = parseJsonObj(decodedResp, "TCL 账号接口")
+        val errorCode = respObj.strOrNull("errorCode").orEmpty()
         if (errorCode.isNotEmpty()) {
-            val msg = respObj["message"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val msg = respObj.strOrNull("message").orEmpty()
             if (errorCode == "NeedCheckValidated") {
                 error("服务端触发安全滑块风控验证 (NeedCheckValidated)，请稍后重试，或展开下方「手动导入凭证」使用已有 Token")
             }
             if (errorCode == "401" || (msg.contains("Token", ignoreCase = true) && !msg.contains("RefreshToken", ignoreCase = true))) {
                 throw CloudTokenExpiredException(msg.ifBlank { "Token 已失效 ($errorCode)" })
             }
+            if (msg.contains("decrypt", ignoreCase = true) || msg.contains("密钥") || msg.contains("解密")) {
+                throw RsaDecryptRetryException(msg)
+            }
             error(msg.ifBlank { "账号接口返回错误 ($errorCode)" })
         }
         return respObj
     }
 
-    private fun fetchOrGetRsaPublicKey(): String {
-        cachedRsaPublicKey?.let { return it }
-        val (status, raw) = sendHttp(
-            method = "GET",
-            fullUrl = "$ACCOUNT_BASE_URL/multi/publicKey?type=RSA",
-            headers = emptyMap(),
-            body = null
-        )
-        if (status !in 200..299) {
-            error("获取 TCL 加密公钥失败 (HTTP $status)")
+    private fun invalidateRsaPublicKey() {
+        synchronized(publicKeyLock) {
+            cachedRsaPublicKey = null
+            cachedRsaPublicKeyAtMs = 0L
         }
-        val obj = json.parseToJsonElement(raw).jsonObject
-        val key = obj["data"]?.jsonObject?.get("publicKey")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-        require(key.isNotEmpty()) { "TCL 加密公钥为空" }
-        cachedRsaPublicKey = key
-        return key
+    }
+
+    private fun fetchOrGetRsaPublicKey(): String {
+        val now = System.currentTimeMillis()
+        val cached = cachedRsaPublicKey
+        if (cached != null && now - cachedRsaPublicKeyAtMs < PUBLIC_KEY_TTL_MS) {
+            return cached
+        }
+        synchronized(publicKeyLock) {
+            val inside = cachedRsaPublicKey
+            if (inside != null && System.currentTimeMillis() - cachedRsaPublicKeyAtMs < PUBLIC_KEY_TTL_MS) {
+                return inside
+            }
+            val (status, raw) = sendHttp(
+                method = "GET",
+                fullUrl = "$ACCOUNT_BASE_URL/multi/publicKey?type=RSA",
+                headers = emptyMap(),
+                body = null,
+                followRedirects = true
+            )
+            if (status !in 200..299) {
+                error("获取 TCL 加密公钥失败 (HTTP $status)")
+            }
+            val obj = parseJsonObj(raw, "公钥接口")
+            val key = obj.objOrNull("data")?.strOrNull("publicKey").orEmpty().trim()
+            require(key.isNotEmpty()) { "TCL 加密公钥为空" }
+            cachedRsaPublicKey = key
+            cachedRsaPublicKeyAtMs = System.currentTimeMillis()
+            return key
+        }
     }
 
     private fun sendHttp(
         method: String,
         fullUrl: String,
         headers: Map<String, String>,
-        body: String?
+        body: String?,
+        followRedirects: Boolean
     ): Pair<Int, String> {
         val conn = (URI.create(fullUrl).toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 15_000
             readTimeout = 20_000
-            instanceFollowRedirects = true
+            instanceFollowRedirects = followRedirects
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
             if (method == "POST") {
                 doOutput = true
+                if (body.isNullOrEmpty()) {
+                    setFixedLengthStreamingMode(0)
+                }
             }
         }
         return try {
@@ -706,53 +796,54 @@ object TclCloudApiClient {
     }
 
     private fun parseAccessInfoToSession(respObj: JsonObject, fallbackPhone: String): TclAccountSession {
-        val data = respObj["data"]?.jsonObject ?: error("登录响应中缺少 data 字段")
-        val token = data["token"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val refreshToken = data["refreshToken"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val userInfo = data["userInfoResp"]?.jsonObject
-        val accountId = userInfo?.get("accountId")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val data = respObj.objOrNull("data") ?: error("登录响应中缺少 data 字段")
+        val token = data.strOrNull("token").orEmpty()
+        val refreshToken = data.strOrNull("refreshToken").orEmpty()
+        val userInfo = data.objOrNull("userInfoResp")
+        val accountId = userInfo?.strOrNull("accountId").orEmpty()
+            .ifBlank { data.strOrNull("accountId").orEmpty() }
         require(token.isNotBlank() && accountId.isNotBlank()) { "登录成功但未获取到有效的 Token 或 AccountId" }
         return TclAccountSession(
             accountId = accountId,
             token = token,
             refreshToken = refreshToken,
-            phone = userInfo?.get("phone")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: fallbackPhone,
-            nickname = userInfo?.get("nickname")?.jsonPrimitive?.contentOrNull.orEmpty(),
-            avatar = userInfo?.get("avatar")?.jsonPrimitive?.contentOrNull.orEmpty(),
+            phone = userInfo?.strOrNull("phone")?.takeIf { it.isNotBlank() } ?: fallbackPhone,
+            nickname = userInfo?.strOrNull("nickname").orEmpty(),
+            avatar = userInfo?.strOrNull("avatar").orEmpty(),
             loginTimeMs = System.currentTimeMillis()
         )
     }
 
     private fun parseFamilyInfo(respObj: JsonObject): CloudFamilyInfo {
-        val data = respObj["data"] as? JsonObject ?: return CloudFamilyInfo()
-        val familyId = data["familyId"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val name = data["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val data = respObj.objOrNull("data") ?: return CloudFamilyInfo()
+        val familyId = data.strOrNull("familyId").orEmpty()
+        val name = data.strOrNull("name").orEmpty()
 
-        val members = (data["members"] as? JsonArray)?.mapNotNull { el ->
+        val members = data.arrOrNull("members")?.mapNotNull { el ->
             val m = el as? JsonObject ?: return@mapNotNull null
             CloudFamilyMember(
-                role = m["role"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                huanId = m["huanId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                accountId = m["accountId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                name = m["name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                headPic = m["headPic"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                role = m.strOrNull("role").orEmpty(),
+                huanId = m.strOrNull("huanId").orEmpty(),
+                accountId = m.strOrNull("accountId").orEmpty(),
+                name = m.strOrNull("name").orEmpty(),
+                headPic = m.strOrNull("headPic").orEmpty()
             )
         }.orEmpty()
 
-        val devices = (data["devices"] as? JsonArray)?.mapNotNull { el ->
+        val devices = data.arrOrNull("devices")?.mapNotNull { el ->
             val d = el as? JsonObject ?: return@mapNotNull null
             CloudTvDevice(
-                did = d["did"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                messageBoxUserId = d["messageBoxUserId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                deviceId = d["deviceId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                name = d["name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                clientType = d["clientType"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                dnum = d["dnum"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                familyId = d["familyId"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { familyId },
-                functionCode = d["functionCode"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                ip = d["ip"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                status = d["status"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                cp = d["cp"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                did = d.strOrNull("did").orEmpty(),
+                messageBoxUserId = d.strOrNull("messageBoxUserId").orEmpty(),
+                deviceId = d.strOrNull("deviceId").orEmpty(),
+                name = d.strOrNull("name").orEmpty(),
+                clientType = d.strOrNull("clientType").orEmpty(),
+                dnum = d.strOrNull("dnum").orEmpty(),
+                familyId = d.strOrNull("familyId").orEmpty().ifBlank { familyId },
+                functionCode = d.strOrNull("functionCode").orEmpty(),
+                ip = d.strOrNull("ip").orEmpty(),
+                status = d.strOrNull("status").orEmpty(),
+                cp = d.strOrNull("cp").orEmpty()
             )
         }.orEmpty()
 
@@ -770,6 +861,18 @@ object TclCloudApiClient {
             msg.contains("token", ignoreCase = true) ||
             msg.contains("未登录", ignoreCase = true)
     }
+
+    private fun parseJsonObj(raw: String, context: String): JsonObject {
+        val parsed = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        return parsed as? JsonObject ?: error("$context 响应格式异常")
+    }
+
+    private fun JsonObject.objOrNull(key: String): JsonObject? = this[key] as? JsonObject
+
+    private fun JsonObject.arrOrNull(key: String): JsonArray? = this[key] as? JsonArray
+
+    private fun JsonObject.strOrNull(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content
 
     /**
      * Exact match with `KmpApiSignUtils.jsonStringWithDict(dict, "YES")`:
@@ -863,13 +966,14 @@ object TclCloudApiClient {
 
     @OptIn(ExperimentalEncodingApi::class)
     private fun aesCbcDecrypt(encryptedBase64: String, key: String, iv: String): String {
+        val cleaned = encryptedBase64.replace(Regex("\\s+"), "")
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
         cipher.init(
             Cipher.DECRYPT_MODE,
             SecretKeySpec(key.toByteArray(Charsets.UTF_8), "AES"),
             IvParameterSpec(iv.toByteArray(Charsets.UTF_8))
         )
-        val decoded = Base64.decode(encryptedBase64)
+        val decoded = Base64.decode(cleaned)
         return String(cipher.doFinal(decoded), Charsets.UTF_8)
     }
 

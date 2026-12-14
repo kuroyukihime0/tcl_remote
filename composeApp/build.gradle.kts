@@ -14,16 +14,76 @@ val resolvedAppVersion = (findProperty("appVersion") as String?)
     ?.removePrefix("v")
     ?.ifBlank { null }
     ?: (findProperty("app.version") as String?)
-    ?: "1.2.1"
+    ?: "1.3.0"
 
 val generatedMetaDir = layout.buildDirectory.dir("generated/tcastMeta/kotlin")
 
 val generateAppBuildInfo by tasks.registering {
     val outDir = generatedMetaDir
     val versionValue = resolvedAppVersion
+    val changelogFile = rootProject.file("CHANGELOG.md")
     inputs.property("appVersion", versionValue)
+    if (changelogFile.exists()) {
+        inputs.file(changelogFile)
+    }
     outputs.dir(outDir)
     doLast {
+        val recentEntries = mutableListOf<Pair<String, List<String>>>()
+        if (changelogFile.exists()) {
+            val lines = changelogFile.readLines(Charsets.UTF_8)
+            var currentVer: String? = null
+            val currentNotes = mutableListOf<String>()
+            val headerRegex = Regex("""^##\s+\[(\d+\.\d+\.\d+[^\]]*)\]""")
+            for (rawLine in lines) {
+                val trimmed = rawLine.trim()
+                val headerMatch = headerRegex.find(trimmed)
+                if (headerMatch != null) {
+                    if (currentVer != null && currentNotes.isNotEmpty()) {
+                        recentEntries.add("v$currentVer" to currentNotes.toList())
+                        if (recentEntries.size >= 4) break
+                    }
+                    currentVer = headerMatch.groupValues[1]
+                    currentNotes.clear()
+                } else if (trimmed.startsWith("## ") || Regex("""^\[[^\]]+\]:""").containsMatchIn(trimmed)) {
+                    if (currentVer != null && currentNotes.isNotEmpty()) {
+                        recentEntries.add("v$currentVer" to currentNotes.toList())
+                        if (recentEntries.size >= 4) break
+                    }
+                    currentVer = null
+                    currentNotes.clear()
+                } else if (currentVer != null && trimmed.startsWith("- ")) {
+                    val clean = trimmed.removePrefix("- ")
+                        .replace("**", "")
+                        .replace("`", "")
+                        .trim()
+                    if (clean.isNotEmpty() && currentNotes.size < 4) {
+                        currentNotes.add(clean)
+                    }
+                }
+            }
+            if (recentEntries.size < 4 && currentVer != null && currentNotes.isNotEmpty()) {
+                recentEntries.add("v$currentVer" to currentNotes.toList())
+            }
+        }
+
+        fun esc(s: String): String = s
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\$", "\\\$")
+
+        val changelogCode = if (recentEntries.isEmpty()) {
+            "emptyList()"
+        } else {
+            recentEntries.joinToString(
+                prefix = "listOf(\n",
+                separator = ",\n",
+                postfix = "\n                )"
+            ) { (ver, notes) ->
+                val notesList = notes.joinToString(", ") { "\"${esc(it)}\"" }
+                "                    \"${esc(ver)}\" to listOf($notesList)"
+            }
+        }
+
         val file = outDir.get().file("com/tcast/cmp/AppBuildInfo.kt").asFile
         file.parentFile.mkdirs()
         file.writeText(
@@ -35,6 +95,7 @@ val generateAppBuildInfo by tasks.registering {
                 const val GITHUB_REPO: String = "kuroyukihime0/tcl_remote"
                 const val GITHUB_REPO_URL: String = "https://github.com/kuroyukihime0/tcl_remote"
                 const val GITHUB_RELEASES_URL: String = "https://github.com/kuroyukihime0/tcl_remote/releases"
+                val RECENT_CHANGELOG: List<Pair<String, List<String>>> = $changelogCode
             }
             """.trimIndent() + "\n"
         )
@@ -114,8 +175,10 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "TcastDeck"
+            // Include jdk.crypto.ec, jdk.unsupported, java.management, etc. for HTTPS & Ktor CIO
+            includeAllModules = true
             val rawVer = resolvedAppVersion.substringBefore("-")
-            packageVersion = rawVer.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) } ?: "1.2.1"
+            packageVersion = rawVer.takeIf { Regex("""^\d+\.\d+\.\d+$""").matches(it) } ?: "1.3.0"
 
             macOS {
                 bundleID = "com.tcast.cmp"

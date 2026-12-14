@@ -43,7 +43,7 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.net.URL
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -77,21 +77,40 @@ object JvmTcastCore {
         return fmt.format(Date(millis))
     }
 
+    private val excludedInterfacePrefixes = listOf(
+        "utun", "tun", "tap", "ppp", "wg", "tailscale",
+        "docker", "veth", "br-", "virbr", "vboxnet", "vmnet",
+        "bridge", "awdl", "llw", "p2p", "rmnet", "ccmni", "lo"
+    )
+
+    private fun interfacePriority(name: String): Int {
+        val lower = name.lowercase(Locale.ROOT)
+        return when {
+            lower.startsWith("wlan") || lower.startsWith("wlp") -> 0
+            lower.startsWith("en") -> 1
+            lower.startsWith("eth") || lower.startsWith("enp") -> 2
+            else -> 3
+        }
+    }
+
     fun getLanNetworkInfo(): NetworkInfo {
         return runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val candidates = mutableListOf<Pair<Int, NetworkInfo>>()
             for (ni in interfaces) {
                 if (!ni.isUp || ni.isLoopback || ni.isVirtual) continue
+                val lowerName = ni.name.orEmpty().lowercase(Locale.ROOT)
+                if (excludedInterfacePrefixes.any { lowerName.startsWith(it) }) continue
                 for (ifAddr in ni.interfaceAddresses) {
                     val addr = ifAddr.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
                         val ip = addr.hostAddress
                         val bcast = ifAddr.broadcast?.hostAddress ?: fallbackBroadcast(ip)
-                        return NetworkInfo(localIp = ip, broadcastIp = bcast)
+                        candidates.add(interfacePriority(lowerName) to NetworkInfo(localIp = ip, broadcastIp = bcast))
                     }
                 }
             }
-            NetworkInfo(null, "255.255.255.255")
+            candidates.minByOrNull { it.first }?.second ?: NetworkInfo(null, "255.255.255.255")
         }.getOrElse {
             NetworkInfo(null, "255.255.255.255")
         }
@@ -119,21 +138,34 @@ object JvmTcastCore {
         networkInfo: NetworkInfo,
         onDeviceFound: (TcastDevice) -> Unit,
         onDeviceOffline: (String) -> Unit,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        onStopCallback: (() -> Unit)? = null
     ): DiscoverySession {
         val running = AtomicBoolean(true)
-        var socketRef: DatagramSocket? = null
+        val socketRef = AtomicReference<DatagramSocket?>(null)
 
         val worker = thread(name = "TcastUdpDiscovery", isDaemon = true) {
             try {
-                val socket = if (!networkInfo.localIp.isNullOrBlank()) {
-                    runCatching {
-                        DatagramSocket(0, InetAddress.getByName(networkInfo.localIp))
-                    }.getOrElse { DatagramSocket() }
-                } else {
-                    DatagramSocket()
+                // Prefer binding port 6537 with SO_REUSEADDR so passive TV BR_ENTRY / BR_EXIT broadcasts are received
+                val socket = runCatching {
+                    DatagramSocket(null).apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(TcastFraming.UDP_DISCOVERY_PORT))
+                    }
+                }.getOrElse {
+                    if (!networkInfo.localIp.isNullOrBlank()) {
+                        runCatching {
+                            DatagramSocket(0, InetAddress.getByName(networkInfo.localIp))
+                        }.getOrElse { DatagramSocket() }
+                    } else {
+                        DatagramSocket()
+                    }
                 }
-                socketRef = socket
+                socketRef.set(socket)
+                if (!running.get()) {
+                    runCatching { socket.close() }
+                    return@thread
+                }
                 socket.broadcast = true
                 socket.soTimeout = 1000
 
@@ -181,15 +213,17 @@ object JvmTcastCore {
                     onLog("UDP 扫描线程退出: ${e.message}")
                 }
             } finally {
-                runCatching { socketRef?.close() }
+                runCatching { socketRef.getAndSet(null)?.close() }
+                runCatching { onStopCallback?.invoke() }
             }
         }
 
         return object : DiscoverySession {
             override fun stop() {
-                running.set(false)
-                runCatching { socketRef?.close() }
-                worker.interrupt()
+                if (running.getAndSet(false)) {
+                    runCatching { socketRef.getAndSet(null)?.close() }
+                    worker.interrupt()
+                }
             }
         }
     }
@@ -204,6 +238,7 @@ object JvmTcastCore {
         runCatching {
             val socket = Socket()
             socket.tcpNoDelay = true
+            socket.keepAlive = true
             socket.connect(InetSocketAddress(ip, port), 5000)
 
             val closed = AtomicBoolean(false)
@@ -303,9 +338,10 @@ object JvmTcastCore {
     fun buildLocalApkItem(
         file: File,
         packageNameOverride: String? = null,
-        appNameOverride: String? = null
+        appNameOverride: String? = null,
+        md5Override: String? = null
     ): LocalApkItem {
-        val md5 = computeMd5(file)
+        val md5 = md5Override?.takeIf { it.isNotBlank() } ?: computeMd5(file)
         val baseName = file.name.removeSuffix(".apk")
         val resolvedPkg = packageNameOverride?.takeIf { it.isNotBlank() }
             ?: ApkManifestParser.extractPackageName(file)
@@ -321,6 +357,10 @@ object JvmTcastCore {
             md5 = md5
         )
     }
+
+    fun isValidApkFile(file: File): Boolean = runCatching {
+        ZipFile(file).use { it.getEntry("AndroidManifest.xml") != null }
+    }.getOrDefault(false)
 
     private fun inferPackageName(baseName: String): String {
         val sanitized = baseName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9._]"), "")
@@ -409,7 +449,7 @@ object JvmTcastCore {
     }
 
     private fun requestGitHubApi(url: String, currentVersion: String): Pair<Int, String> {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        val conn = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 8000
             readTimeout = 8000
@@ -448,11 +488,29 @@ object JvmTcastCore {
                 ?: assets.firstOrNull { it.first.endsWith(".apk", ignoreCase = true) }
         }
         val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
-        return when {
-            os.contains("mac") -> assets.firstOrNull { it.first.endsWith(".dmg", ignoreCase = true) }
-            os.contains("win") -> assets.firstOrNull { it.first.endsWith(".msi", ignoreCase = true) }
-            else -> assets.firstOrNull { it.first.endsWith(".deb", ignoreCase = true) }
+        val arch = System.getProperty("os.arch").orEmpty().lowercase(Locale.ROOT)
+        val isArm = arch.contains("aarch64") || arch.contains("arm")
+        val targetExt = when {
+            os.contains("mac") -> ".dmg"
+            os.contains("win") -> ".msi"
+            else -> ".deb"
         }
+        val extMatches = assets.filter { it.first.endsWith(targetExt, ignoreCase = true) }
+        if (extMatches.isEmpty()) return null
+
+        // Match CPU architecture strictly when asset names specify an architecture token
+        val archMatched = extMatches.firstOrNull { (name, _) ->
+            val lower = name.lowercase(Locale.ROOT)
+            val mentionsArm = lower.contains("arm64") || lower.contains("aarch64")
+            val mentionsX64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64")
+            when {
+                isArm && mentionsArm -> true
+                !isArm && mentionsX64 -> true
+                !mentionsArm && !mentionsX64 -> true
+                else -> false
+            }
+        }
+        return archMatched
     }
 }
 
@@ -495,27 +553,32 @@ internal object ApkManifestParser {
                     strings = parseStringPool(data, offset)
                 }
                 CHUNK_START_ELEMENT -> {
-                    if (strings.isNotEmpty() && offset + 36 <= data.size) {
-                        val nameIdx = buf.getInt(offset + 20)
+                    // ResXMLTree_node (headerSize=16) followed by ResXMLTree_attrExt (20 bytes).
+                    // attrStart is measured relative to the start of ResXMLTree_attrExt (offset + headerSize).
+                    val extBase = offset + headerSize
+                    if (strings.isNotEmpty() && extBase + 20 <= offset + chunkSize) {
+                        val nameIdx = buf.getInt(extBase + 4)
                         val elemName = strings.getOrNull(nameIdx)
                         if (elemName == "manifest") {
-                            val attrStart = buf.getShort(offset + 24).toInt() and 0xFFFF
-                            val attrSize = buf.getShort(offset + 26).toInt() and 0xFFFF
-                            val attrCount = buf.getShort(offset + 28).toInt() and 0xFFFF
-                            val attrsBase = offset + headerSize + (attrStart - 20).coerceAtLeast(0)
-                            for (i in 0 until attrCount) {
-                                val aOff = attrsBase + i * attrSize
-                                if (aOff + 20 > offset + chunkSize) break
-                                val attrNameIdx = buf.getInt(aOff + 4)
-                                val rawValIdx = buf.getInt(aOff + 8)
-                                val valType = buf.get(aOff + 15).toInt() and 0xFF
-                                val valData = buf.getInt(aOff + 16)
-                                if (strings.getOrNull(attrNameIdx) == "package") {
-                                    if (rawValIdx >= 0 && rawValIdx < strings.size) {
-                                        return strings[rawValIdx]
-                                    }
-                                    if (valType == TYPE_STRING && valData >= 0 && valData < strings.size) {
-                                        return strings[valData]
+                            val attrStart = buf.getShort(extBase + 8).toInt() and 0xFFFF
+                            val attrSize = buf.getShort(extBase + 10).toInt() and 0xFFFF
+                            val attrCount = buf.getShort(extBase + 12).toInt() and 0xFFFF
+                            val attrsBase = extBase + attrStart
+                            if (attrSize >= 20 && attrsBase >= extBase) {
+                                for (i in 0 until attrCount) {
+                                    val aOff = attrsBase + i * attrSize
+                                    if (aOff + 20 > offset + chunkSize) break
+                                    val attrNameIdx = buf.getInt(aOff + 4)
+                                    val rawValIdx = buf.getInt(aOff + 8)
+                                    val valType = buf.get(aOff + 15).toInt() and 0xFF
+                                    val valData = buf.getInt(aOff + 16)
+                                    if (strings.getOrNull(attrNameIdx) == "package") {
+                                        if (rawValIdx >= 0 && rawValIdx < strings.size) {
+                                            return strings[rawValIdx]
+                                        }
+                                        if (valType == TYPE_STRING && valData >= 0 && valData < strings.size) {
+                                            return strings[valData]
+                                        }
                                     }
                                 }
                             }
@@ -539,6 +602,7 @@ internal object ApkManifestParser {
         val result = ArrayList<String>(stringCount.coerceAtLeast(0))
 
         for (i in 0 until stringCount) {
+            if (offsetsBase + i * 4 + 4 > data.size) break
             val strRelOffset = buf.getInt(offsetsBase + i * 4)
             var pos = dataBase + strRelOffset
             if (pos < 0 || pos >= data.size) {
@@ -549,19 +613,35 @@ internal object ApkManifestParser {
                 // Skip UTF-16 char length (1 or 2 bytes)
                 val first = data[pos].toInt() and 0xFF
                 pos += if ((first and 0x80) != 0) 2 else 1
+                if (pos >= data.size) {
+                    result.add("")
+                    continue
+                }
                 // Read UTF-8 byte length (1 or 2 bytes)
                 var byteLen = data[pos].toInt() and 0xFF
                 pos += 1
                 if ((byteLen and 0x80) != 0) {
+                    if (pos >= data.size) {
+                        result.add("")
+                        continue
+                    }
                     byteLen = ((byteLen and 0x7F) shl 8) or (data[pos].toInt() and 0xFF)
                     pos += 1
                 }
                 val safeLen = byteLen.coerceIn(0, (data.size - pos).coerceAtLeast(0))
                 result.add(String(data, pos, safeLen, Charsets.UTF_8))
             } else {
+                if (pos + 2 > data.size) {
+                    result.add("")
+                    continue
+                }
                 var charLen = buf.getShort(pos).toInt() and 0xFFFF
                 pos += 2
                 if ((charLen and 0x8000) != 0) {
+                    if (pos + 2 > data.size) {
+                        result.add("")
+                        continue
+                    }
                     charLen = ((charLen and 0x7FFF) shl 16) or (buf.getShort(pos).toInt() and 0xFFFF)
                     pos += 2
                 }
@@ -581,22 +661,39 @@ internal object ApkManifestParser {
  */
 class KtorApkHttpServer : ApkHttpServer {
     private val files = ConcurrentHashMap<String, Pair<File, String>>()
+    private val serverLock = Any()
+    @Volatile
     private var server: EmbeddedServer<*, *>? = null
+    @Volatile
     private var hostIp: String = "127.0.0.1"
 
+    @Volatile
     override var port: Int = 18653
         private set
 
     override val isRunning: Boolean
         get() = server != null
 
-    @Synchronized
-    override fun start(localIp: String): Int {
+    override suspend fun start(localIp: String): Int = withContext(Dispatchers.IO) {
         hostIp = localIp
-        if (server != null) return port
+        server?.let { return@withContext port }
 
-        val chosenPort = pickAvailablePort(preferred = 18653)
-        val instance = embeddedServer(CIO, port = chosenPort, host = "0.0.0.0") {
+        val instance = runCatching {
+            createAndStartServer(preferredPort = 18653)
+        }.getOrElse {
+            createAndStartServer(preferredPort = 0)
+        }
+        val boundPort = instance.engine.resolvedConnectors().firstOrNull()?.port
+            ?: error("Ktor APK 服务器未能绑定监听端口")
+        synchronized(serverLock) {
+            server = instance
+            port = boundPort
+        }
+        boundPort
+    }
+
+    private fun createAndStartServer(preferredPort: Int): EmbeddedServer<*, *> {
+        val instance = embeddedServer(CIO, port = preferredPort, host = "0.0.0.0") {
             install(PartialContent)
             install(AutoHeadResponse)
             routing {
@@ -612,6 +709,8 @@ class KtorApkHttpServer : ApkHttpServer {
                         override val contentType: ContentType = ContentType.Application.OctetStream
                         override val contentLength: Long = file.length()
                         override fun readFrom(): ByteReadChannel = file.readChannel()
+                        override fun readFrom(range: LongRange): ByteReadChannel =
+                            file.readChannel(start = range.first, endInclusive = range.last)
                     }
                     call.respond(content)
                 }
@@ -621,17 +720,7 @@ class KtorApkHttpServer : ApkHttpServer {
             }
         }
         instance.start(wait = false)
-        server = instance
-        port = chosenPort
-        return port
-    }
-
-    private fun pickAvailablePort(preferred: Int): Int {
-        return runCatching {
-            ServerSocket(preferred).use { it.localPort }
-        }.getOrElse {
-            ServerSocket(0).use { it.localPort }
-        }
+        return instance
     }
 
     override fun registerApk(md5: String, filePath: String, fileName: String): String {
@@ -639,10 +728,17 @@ class KtorApkHttpServer : ApkHttpServer {
         return "http://$hostIp:$port/apk/$md5"
     }
 
-    @Synchronized
     override fun stop() {
-        runCatching { server?.stop(300, 1000) }
-        server = null
-        files.clear()
+        val toStop = synchronized(serverLock) {
+            val s = server
+            server = null
+            files.clear()
+            s
+        }
+        if (toStop != null) {
+            thread(name = "TcastKtorStop", isDaemon = true) {
+                runCatching { toStop.stop(200, 800) }
+            }
+        }
     }
 }

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.BookmarkAdded
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -34,6 +35,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -41,7 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,11 +74,12 @@ fun DevicesScreen(
     onDisconnect: () -> Unit,
     onForgetRemembered: () -> Unit,
     onManualConnect: (ip: String, name: String) -> Unit,
+    onRemoveManualDevice: (ip: String) -> Unit = {},
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
-    var manualIp by remember { mutableStateOf("") }
-    var manualName by remember { mutableStateOf("") }
+    var manualIp by rememberSaveable { mutableStateOf("") }
+    var manualName by rememberSaveable { mutableStateOf("") }
     val columns = if (isWide) 2 else 1
 
     LazyVerticalGrid(
@@ -290,7 +293,7 @@ fun DevicesScreen(
                             )
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = "${remembered.ip}${if (remembered.mac.isNotBlank()) " · ${remembered.mac}" else ""} · 扫描到后自动回连",
+                                text = "${remembered.ip}${if (remembered.mac.isNotBlank()) " · ${remembered.mac}" else ""} · ${if (state.settings.autoReconnectRemembered) "扫描到后自动回连" else "自动回连已关闭"}",
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp,
                                 color = ext.textSecondary
@@ -473,7 +476,7 @@ fun DevicesScreen(
                 val isConnecting = (state.connectionState as? ConnectionState.Connecting)?.ip == device.ip
                 SoftCard(
                     radius = TcastRadii.md,
-                    onClick = { if (!isConnected) onConnect(device) }
+                    onClick = { if (!isConnected && !isConnecting) onConnect(device) }
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -516,13 +519,31 @@ fun DevicesScreen(
                         when {
                             isConnected -> StatusPill("已连接", ext.semanticGreen)
                             isConnecting -> StatusPill("连接中", ext.semanticAmber)
-                            else -> OutlinedButton(
-                                onClick = { onConnect(device) },
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.4f)),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            else -> Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text("连接", color = ext.primaryBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                if (device.isManual) {
+                                    IconButton(
+                                        onClick = { onRemoveManualDevice(device.ip) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "删除手动设备",
+                                            tint = ext.textSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { onConnect(device) },
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, ext.primaryBlue.copy(alpha = 0.4f)),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) {
+                                    Text("连接", color = ext.primaryBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                }
                             }
                         }
                     }

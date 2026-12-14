@@ -130,25 +130,74 @@ sealed interface UpdateCheckState {
     data class Error(val message: String) : UpdateCheckState
 }
 
+data class LanSnapshotPreview(
+    val imageUrl: String,
+    val imageBytes: ByteArray,
+    val capturedAtText: String
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LanSnapshotPreview) return false
+        return imageUrl == other.imageUrl &&
+            capturedAtText == other.capturedAtText &&
+            imageBytes.contentEquals(other.imageBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = imageUrl.hashCode()
+        result = 31 * result + imageBytes.contentHashCode()
+        result = 31 * result + capturedAtText.hashCode()
+        return result
+    }
+}
+
 object VersionComparator {
     /**
-     * Compares semantic versions like "v1.2.0" and "1.1.0-3".
+     * Compares semantic versions like "v1.2.1" and "1.2.1-rc1".
+     * Stable release (no prerelease suffix) ranks higher than same-core prerelease.
      * Returns > 0 if latest > current, 0 if equal, < 0 if latest < current.
      */
     fun compare(latest: String, current: String): Int {
-        val lParts = parseNumericParts(latest)
-        val cParts = parseNumericParts(current)
+        val (lParts, lPre) = parseVersion(latest)
+        val (cParts, cPre) = parseVersion(current)
         val maxLen = maxOf(lParts.size, cParts.size)
         for (i in 0 until maxLen) {
             val l = lParts.getOrElse(i) { 0 }
             val c = cParts.getOrElse(i) { 0 }
             if (l != c) return l.compareTo(c)
         }
-        return 0
+        if (lPre.isEmpty() && cPre.isEmpty()) return 0
+        if (lPre.isEmpty()) return 1
+        if (cPre.isEmpty()) return -1
+        return comparePrerelease(lPre, cPre)
     }
 
-    private fun parseNumericParts(version: String): List<Int> {
-        val clean = version.trim().removePrefix("v").removePrefix("V").substringBefore("-")
-        return clean.split(".").map { it.toIntOrNull() ?: 0 }
+    private fun parseVersion(version: String): Pair<List<Int>, String> {
+        val clean = version.trim().removePrefix("v").removePrefix("V").substringBefore("+")
+        val dashIdx = clean.indexOf('-')
+        val core = if (dashIdx >= 0) clean.substring(0, dashIdx) else clean
+        val pre = if (dashIdx >= 0) clean.substring(dashIdx + 1) else ""
+        val parts = core.split(".").map { it.toIntOrNull() ?: 0 }
+        return parts to pre
+    }
+
+    private fun comparePrerelease(a: String, b: String): Int {
+        val aIds = a.split(".")
+        val bIds = b.split(".")
+        val maxLen = maxOf(aIds.size, bIds.size)
+        for (i in 0 until maxLen) {
+            val x = aIds.getOrNull(i) ?: return -1
+            val y = bIds.getOrNull(i) ?: return 1
+            val xi = x.toIntOrNull()
+            val yi = y.toIntOrNull()
+            val cmp = when {
+                xi != null && yi != null -> xi.compareTo(yi)
+                xi != null -> -1
+                yi != null -> 1
+                else -> x.compareTo(y, ignoreCase = true)
+            }
+            if (cmp != 0) return cmp
+        }
+        return 0
     }
 }

@@ -1,6 +1,7 @@
 package com.tcast.cmp.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,6 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -38,6 +42,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -45,23 +50,32 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tcast.cmp.platform.PlatformBridge
 import com.tcast.cmp.protocol.ConnectionState
 import com.tcast.cmp.protocol.QuickShortcut
 import com.tcast.cmp.protocol.RemoteKey
@@ -71,6 +85,8 @@ import com.tcast.cmp.theme.SoftCard
 import com.tcast.cmp.theme.StatusPill
 import com.tcast.cmp.theme.TcastRadii
 import com.tcast.cmp.theme.TcastThemeTokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -80,14 +96,27 @@ fun RemoteScreen(
     isWide: Boolean,
     onSendKey: (RemoteKey) -> Unit,
     onSendShortcut: (QuickShortcut) -> Unit,
-    onSendText: (String) -> Unit,
+    onSendText: (String) -> Boolean,
     onOpenDeviceCenter: () -> Unit,
+    onTouchpadModeChanged: (Boolean) -> Unit = {},
+    onDismissLanSnapshot: () -> Unit = {},
+    onOpenUrl: (String) -> Unit = {},
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
-    var modeIndex by remember { mutableStateOf(0) } // 0 = 方向轮盘, 1 = 触控手势板
-    var inputText by remember { mutableStateOf("") }
+    var modeIndex by rememberSaveable { mutableStateOf(0) } // 0 = 方向轮盘, 1 = 触控手势板
+    var inputText by rememberSaveable { mutableStateOf("") }
     val isConnected = state.connectionState is ConnectionState.Connected
+
+    LaunchedEffect(modeIndex) {
+        onTouchpadModeChanged(modeIndex == 1)
+    }
+
+    val submitText = {
+        if (inputText.isNotBlank() && onSendText(inputText)) {
+            inputText = ""
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -138,10 +167,7 @@ fun RemoteScreen(
                     TextInputCard(
                         inputText = inputText,
                         onTextChange = { inputText = it },
-                        onSubmit = {
-                            onSendText(inputText)
-                            inputText = ""
-                        }
+                        onSubmit = submitText
                     )
                     QuickShortcutsCard(onSendShortcut = onSendShortcut)
                 }
@@ -156,13 +182,55 @@ fun RemoteScreen(
             TextInputCard(
                 inputText = inputText,
                 onTextChange = { inputText = it },
-                onSubmit = {
-                    onSendText(inputText)
-                    inputText = ""
-                }
+                onSubmit = submitText
             )
             QuickShortcutsCard(onSendShortcut = onSendShortcut)
         }
+    }
+
+    val lanShot = state.lanSnapshotPreview
+    if (lanShot != null) {
+        val decoded by produceState<ImageBitmap?>(initialValue = null, key1 = lanShot.imageBytes) {
+            value = withContext(Dispatchers.Default) {
+                PlatformBridge.decodeImageBitmap(lanShot.imageBytes)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = onDismissLanSnapshot,
+            title = { Text("局域网电视截屏 (${lanShot.capturedAtText})", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(TcastRadii.sm))
+                        .background(ext.terminalCanvas),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = decoded
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = "局域网电视截屏",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text("正在解码截屏...", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissLanSnapshot) {
+                    Text("关闭")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { onOpenUrl(lanShot.imageUrl) }) {
+                    Text("浏览器打开原图")
+                }
+            }
+        )
     }
 }
 
@@ -335,6 +403,7 @@ private fun DpadWheel(onSendKey: (RemoteKey) -> Unit) {
 @Composable
 private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
     val ext = TcastThemeTokens.colors
+    val currentOnSendKey by rememberUpdatedState(onSendKey)
     var totalDx by remember { mutableStateOf(0f) }
     var totalDy by remember { mutableStateOf(0f) }
 
@@ -347,8 +416,8 @@ private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
             .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.lg))
             .pointerInput(Unit) {
                 detectTapGestures(
-                    onTap = { onSendKey(RemoteKey.Ok) },
-                    onDoubleTap = { onSendKey(RemoteKey.Back) }
+                    onTap = { currentOnSendKey(RemoteKey.Ok) },
+                    onDoubleTap = { currentOnSendKey(RemoteKey.Back) }
                 )
             }
             .pointerInput(Unit) {
@@ -364,9 +433,9 @@ private fun GestureTouchPad(onSendKey: (RemoteKey) -> Unit) {
                     onDragEnd = {
                         val threshold = 48f
                         if (abs(totalDx) > abs(totalDy) && abs(totalDx) > threshold) {
-                            onSendKey(if (totalDx > 0) RemoteKey.Right else RemoteKey.Left)
+                            currentOnSendKey(if (totalDx > 0) RemoteKey.Right else RemoteKey.Left)
                         } else if (abs(totalDy) > threshold) {
-                            onSendKey(if (totalDy > 0) RemoteKey.Down else RemoteKey.Up)
+                            currentOnSendKey(if (totalDy > 0) RemoteKey.Down else RemoteKey.Up)
                         }
                     }
                 )
@@ -421,6 +490,8 @@ private fun TextInputCard(
                     )
                 },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { onSubmit() }),
                 shape = RoundedCornerShape(TcastRadii.sm),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = ext.primaryBlue,

@@ -63,12 +63,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
@@ -91,6 +94,8 @@ import com.tcast.cmp.theme.SoftCard
 import com.tcast.cmp.theme.StatusPill
 import com.tcast.cmp.theme.TcastRadii
 import com.tcast.cmp.theme.TcastThemeTokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun CloudRemoteScreen(
@@ -152,13 +157,13 @@ private fun CloudLoginView(
     bottomPadding: Dp
 ) {
     val ext = TcastThemeTokens.colors
-    var phone by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
-    var showManualImport by remember { mutableStateOf(false) }
-    var manualAccountId by remember { mutableStateOf("") }
-    var manualToken by remember { mutableStateOf("") }
-    var manualRefreshToken by remember { mutableStateOf("") }
+    var phone by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
+    var showPassword by rememberSaveable { mutableStateOf(false) }
+    var showManualImport by rememberSaveable { mutableStateOf(false) }
+    var manualAccountId by rememberSaveable { mutableStateOf("") }
+    var manualToken by rememberSaveable { mutableStateOf("") }
+    var manualRefreshToken by rememberSaveable { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -262,9 +267,9 @@ private fun LoginFormCard(
             value = phone,
             onValueChange = onPhoneChange,
             label = { Text("手机号 / TCL 账号") },
-            placeholder = { Text("例如 13800138000") },
+            placeholder = { Text("例如 13800138000 或邮箱账号") },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
             shape = RoundedCornerShape(TcastRadii.sm),
             modifier = Modifier.fillMaxWidth()
         )
@@ -476,7 +481,7 @@ private fun CloudLoggedInView(
     onOpenUrl: (String) -> Unit,
     bottomPadding: Dp
 ) {
-    var selectedSubTab by remember { mutableStateOf(0) }
+    var selectedSubTab by rememberSaveable { mutableStateOf(0) }
     var showPowerOffConfirm by remember { mutableStateOf(false) }
     var pendingRemoveDevice by remember { mutableStateOf<CloudTvDevice?>(null) }
 
@@ -673,7 +678,7 @@ private fun AccountBannerCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "ID: ${session.accountId}" + if (session.phone.isNotBlank()) " · ${session.phone}" else "",
+                    text = "ID: ${session.accountId}" + if (session.phone.isNotBlank()) " · ${maskPhoneForUi(session.phone)}" else "",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = ext.textSecondary,
@@ -685,11 +690,19 @@ private fun AccountBannerCard(
                 onClick = onRefreshSession,
                 enabled = !isBusy
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "刷新登录凭证",
-                    tint = ext.primaryBlue
-                )
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = ext.primaryBlue
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "刷新登录凭证",
+                        tint = ext.primaryBlue
+                    )
+                }
             }
             OutlinedButton(
                 onClick = onLogout,
@@ -951,23 +964,21 @@ private fun SnapshotPreviewCard(
                     }
                 }
                 is CloudSnapshotState.Loaded -> {
-                    val bitmap = remember(snapshotState.imageBytes) {
-                        PlatformBridge.decodeImageBitmap(snapshotState.imageBytes)
+                    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = snapshotState.imageBytes) {
+                        value = withContext(Dispatchers.Default) {
+                            PlatformBridge.decodeImageBitmap(snapshotState.imageBytes)
+                        }
                     }
-                    if (bitmap != null) {
+                    val decoded = bitmap
+                    if (decoded != null) {
                         Image(
-                            bitmap = bitmap,
+                            bitmap = decoded,
                             contentDescription = "电视远程截屏",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
-                        Text(
-                            text = "截图已下载，但解码失败，可点击下方按钮在浏览器打开",
-                            fontSize = 12.sp,
-                            color = Color(0xFFCBD5E1),
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        CircularProgressIndicator(color = ext.accentCyan, strokeWidth = 2.dp)
                     }
                 }
             }
@@ -1222,6 +1233,15 @@ private fun FamilyManagementCard(
             }
         }
 
+        if (!cloudState.lastError.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = cloudState.lastError,
+                fontSize = 12.sp,
+                color = ext.semanticRed
+            )
+        }
+
         if (family == null || family.familyId.isBlank()) {
             Spacer(Modifier.height(10.dp))
             Text(
@@ -1305,7 +1325,11 @@ private fun FamilyManagementCard(
                     )
                 }
                 if (invite.expiredIn.isNotBlank()) {
-                    StatusPill(label = "有效 ${invite.expiredIn}", tint = ext.primaryBlue, leadingDot = false)
+                    StatusPill(
+                        label = formatInviteExpiry(invite.expiredIn),
+                        tint = ext.primaryBlue,
+                        leadingDot = false
+                    )
                 }
             }
         }
@@ -1442,5 +1466,28 @@ private fun CloudSectionHeader(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+private fun maskPhoneForUi(phone: String): String {
+    val clean = phone.trim()
+    return if (clean.length >= 7 && !clean.contains("*")) {
+        "${clean.take(3)}****${clean.takeLast(4)}"
+    } else {
+        clean
+    }
+}
+
+private fun formatInviteExpiry(raw: String): String {
+    val num = raw.trim().toLongOrNull() ?: return "有效 $raw"
+    return when {
+        num <= 0L -> "限时有效"
+        num < 60L -> "${num} 秒内有效"
+        num < 3600L -> "${num / 60} 分钟内有效"
+        num <= 86400L * 30L -> {
+            val hours = num / 3600L
+            if (hours >= 24L && hours % 24L == 0L) "${hours / 24L} 天内有效" else "${hours} 小时内有效"
+        }
+        else -> "有效期截止"
     }
 }

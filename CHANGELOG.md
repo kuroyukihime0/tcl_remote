@@ -4,8 +4,32 @@
 
 ## [Unreleased]
 
-### Changed
-- 收敛 `.github/workflows/cd.yml` 触发条件为仅在推送 `v*` 标签或手动 `workflow_dispatch` 时运行，避免 Git Flow 推送 `main` / `develop` / `v*` 时重复触发 3 次全平台 CD 构建。
+## [1.3.0] - 2026-12-14
+
+### Fixed
+- **局域网协议与 APK 解析**：
+  - 修复 `ApkManifestParser` 解析二进制 `AndroidManifest.xml` 时属性基址偏移少 20 字节导致的错位与末位属性丢失问题，并补齐字符串池越界检查；
+  - 对齐官方 `TcastResponseCommand`：`223>>GET` 字段数阈值放宽至 `>= 4` 并按包名去重、`223>>PROGRESS` 放宽至 `>= 5`、`223>>OPEN` 缺省第 3 段默认成功、`223>>INSTALL` 未知状态回落为拒绝安装；
+  - UDP 扫描优先绑定 `6537` 端口（`SO_REUSEADDR`）接收被动广播、智能排除 VPN/Docker/虚拟网卡、Android 侧自动持有并释放 `WifiManager.MulticastLock`；
+  - `KtorApkHttpServer` 改为等待真实端口绑定就绪后再发 `223>>INSTALL`、重写 `readFrom(LongRange)` 支持真断点续传，且 `stop()` 异步执行不再阻塞主线程；
+  - 修复 `TcastController` 并发 `logCounter`/`offlineRemoveJobs` 线程安全隐患、`dispose()` 取消协程作用域、并发 `connect()` Socket 泄漏、旧连接断连回调污染新连接与心跳失效自动断连。
+- **云端账号与广域网远控**：
+  - 消除 `TclCloudApiClient` 多处 `?.jsonObject` 遇 `JsonNull` 崩溃问题，统一使用安全类型转换；
+  - 网关层补齐官方通用 `user-id`/`user-token` 头，`/tcast/v1/videoresource` 接入缓存与失败阻断（不再发送空播放器参数）；
+  - RSA 公钥缓存增加 30 分钟 TTL 与加解密异常自动失效重试；`errorcode` 允许为空或 `"0"`；修复 `cloudUpdateFamilyName` 覆盖已绑定设备/成员列表问题；
+  - `CloudTokenExpiredException` 迁至 `commonMain` 并通过 `Mutex` 实现单飞 Token 自动刷新，引入 `cloudSessionEpoch` 彻底消除退出登录与在途请求竞态；
+  - 远程截屏轮询保留真实错误并在鉴权失效时立即中止；设备上报 `sysVer` 传真实系统版本；Desktop 凭证文件加锁原子写入并收紧 `0600` 权限；下载图片限制 10MB 上限并改在后台线程解码。
+- **Android 宿主、UI 交互与桌面打包**：
+  - Android 选包改为后台线程单次流式拷贝 + MD5 计算 + 合法 APK 校验，UUID 隔离缓存文件名并在启动时清理旧缓存，彻底消除大 APK ANR；修复 `uiMode` 变更重建、`apkPickerLauncher` 静态竞态与 Predictive Back 退化；
+  - 桌面端 `nativeDistributions` 启用 `includeAllModules = true`，修复 CD 打包产物缺少 `jdk.crypto.ec` 导致 HTTPS 失效问题；
+  - 修复设备中心触摸穿透与底部 Dock 叠加、触控手势板与 `HorizontalPager` 抢手势、终端满 300 条停止自动滚动、设置页缺 `imePadding()`、暗色终端/手动切主题状态栏图标不可见等问题。
+- **CD 与更新检查**：
+  - 收敛 `.github/workflows/cd.yml` 仅在 `v*` 标签或手动 `workflow_dispatch` 触发，移除过时默认 Tag、经 `env` 传参防注入、显式安装 `build-tools;36.1.0` 并修复末段 CHANGELOG 正则提取；
+  - GitHub Release 更新检查补充 CPU 架构匹配（区分 arm64 / x64）与 SemVer 预发布版本优先级比较。
+
+### Added
+- 局域网遥控支持 `225` 电视截屏响应弹窗预览与 `247` 一键清理结果提示；
+- 电视应用卸载增加二次确认弹窗，手动直连支持 IPv4 校验与删除，遥控器/终端输入框支持键盘 `Send` 回车发送，设置页「近期更新日志」改为构建期自动从 `CHANGELOG.md` 生成。
 
 ## [1.2.1] - 2026-12-14
 
@@ -56,7 +80,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.1...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.3.0...develop
+[1.3.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/kuroyukihime0/tcl_remote/compare/8c3112b...v1.1.0
