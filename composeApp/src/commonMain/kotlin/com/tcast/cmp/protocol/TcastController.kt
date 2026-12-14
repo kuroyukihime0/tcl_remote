@@ -1207,6 +1207,7 @@ class TcastController {
                         versionName = release.versionName,
                         ignoredVersion = _uiState.value.settings.ignoredUpdateVersion
                     )
+                    val shouldPromptDialog = !silent || !ignored
                     _uiState.update { state ->
                         val nextDownload = when (val dl = state.updateDownloadState) {
                             is AppUpdateDownloadState.ReadyToInstall ->
@@ -1221,11 +1222,8 @@ class TcastController {
                                 latest = release
                             ),
                             updateDownloadState = nextDownload,
-                            updatePromptRelease = if (silent && !ignored) release else state.updatePromptRelease
+                            updatePromptRelease = if (shouldPromptDialog) release else state.updatePromptRelease
                         )
-                    }
-                    if (!silent) {
-                        emitToast("发现新版本 ${release.tagName}")
                     }
                     appendLog(
                         LogDirection.SYS,
