@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-14
+
+### Added
+- **遥控按键震动反馈与设置开关**：
+  - 为方向轮盘（D-Pad 单击及长按连发）、中心确认键、触控手势板、电源/返回/主页/菜单/音量键、快捷电视指令以及云端远控指令接入分级触觉震动反馈（Android 优先调用原生 `View.performHapticFeedback`，并兼容 `VibrationEffect` / `Vibrator` 回退）；
+  - 在「设置 → 应用设置」新增 **遥控按键震动反馈** 开关（默认开启，持久化保存，开启时即时触发触觉确认）。
+
+### Changed
+- **方向轮盘（D-Pad）全扇区响应区域重构**：
+  - 轮盘扩大至 `240dp`，改用极坐标 90° 四扇区 + 中心 `OK` 圆盘命中算法，彻底消除轮盘环形区域点击死区；
+  - 新增 45° 象限分隔线、按下扇区高亮弧与 `OK` 键缩放反馈，并支持方向键长按连发（兼容页面纵滑与 Tab 横滑不误触）。
+- **底栏 Tab 切换体验优化**：
+  - 点击移动端悬浮底栏切换 Tab 时，仅在与当前 Tab 相邻时播放平滑切换动画，跨 Tab 跳转改为即时直达，避免滑过无关中间页。
+
 ## [1.3.0] - 2026-12-14
 
 ### Fixed
@@ -80,7 +94,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.3.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.4.0...develop
+[1.4.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.1.0...v1.2.0
