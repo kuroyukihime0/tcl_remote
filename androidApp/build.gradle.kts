@@ -13,9 +13,9 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
-val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.4.0"
+val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.5.0"
 val appVersionName = (findProperty("appVersion") as String?)?.removePrefix("v")?.ifBlank { null } ?: defaultAppVersion
-val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 6
+val appVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 7
 
 android {
     namespace = "com.tcast.cmp"
@@ -72,4 +72,8 @@ android {
 dependencies {
     implementation(projects.composeApp)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.yidun.captcha) {
+        exclude(group = "com.android.support")
+    }
+    implementation(libs.glide)
 }

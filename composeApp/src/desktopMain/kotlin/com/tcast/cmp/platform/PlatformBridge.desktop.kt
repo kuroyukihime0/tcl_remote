@@ -3,6 +3,7 @@ package com.tcast.cmp.platform
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import com.tcast.cmp.protocol.AppSettings
+import com.tcast.cmp.protocol.CloudCaptchaCancelledException
 import com.tcast.cmp.protocol.CloudFamilyInfo
 import com.tcast.cmp.protocol.CloudInviteCode
 import com.tcast.cmp.protocol.GitHubReleaseInfo
@@ -11,6 +12,23 @@ import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.TcastDevice
 import com.tcast.cmp.protocol.TclAccountSession
 import com.tcast.cmp.protocol.ThemeMode
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import org.jetbrains.skia.Image as SkiaImage
 import java.awt.Desktop
 import java.awt.FileDialog
@@ -300,6 +318,224 @@ actual object PlatformBridge {
             SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap()
         }.getOrNull()
     }
+
+    actual suspend fun requestYiDunCaptcha(captchaId: String): Result<String> = withContext(Dispatchers.IO) {
+        val nonce = UUID.randomUUID().toString().replace("-", "")
+        val resultDeferred = CompletableDeferred<Result<String>>()
+        val htmlPage = buildDesktopYiDunHtml(captchaId = captchaId, nonce = nonce)
+
+        val server = runCatching {
+            embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+                routing {
+                    get("/captcha") {
+                        val reqNonce = call.request.queryParameters["nonce"].orEmpty()
+                        if (reqNonce != nonce) {
+                            call.respondText("Invalid captcha session", status = HttpStatusCode.Forbidden)
+                            return@get
+                        }
+                        call.respondText(htmlPage, ContentType.Text.Html.withParameter("charset", "utf-8"))
+                    }
+                    post("/callback") {
+                        val body = runCatching { call.receiveText() }.getOrDefault("")
+                        val obj = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                        val reqNonce = (obj?.get("nonce") as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+                        if (reqNonce != nonce) {
+                            call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
+                            return@post
+                        }
+                        val cancelled = (obj?.get("cancelled") as? JsonPrimitive)?.booleanOrNull == true
+                        val errorMsg = (obj?.get("error") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+                        val validate = (obj?.get("validate") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+                        when {
+                            validate.isNotEmpty() -> {
+                                resultDeferred.complete(Result.success(validate))
+                                call.respondText("OK")
+                            }
+                            cancelled -> {
+                                resultDeferred.complete(Result.failure(CloudCaptchaCancelledException("已取消人机安全验证")))
+                                call.respondText("CANCELLED")
+                            }
+                            else -> {
+                                resultDeferred.complete(
+                                    Result.failure(
+                                        IllegalStateException(errorMsg.ifBlank { "易盾人机验证失败，请重试" })
+                                    )
+                                )
+                                call.respondText("ERROR")
+                            }
+                        }
+                    }
+                }
+            }.apply { start(wait = false) }
+        }.getOrElse { err ->
+            return@withContext Result.failure(IllegalStateException("无法启动本地易盾验证服务：${err.message}", err))
+        }
+
+        try {
+            val boundPort = server.engine.resolvedConnectors().firstOrNull()?.port
+                ?: return@withContext Result.failure(IllegalStateException("本地验证服务未分配有效端口"))
+            val url = "http://127.0.0.1:$boundPort/captcha?nonce=$nonce"
+            val opened = openUrl(url)
+            if (!opened) {
+                return@withContext Result.failure(IllegalStateException("无法自动打开系统浏览器，请手动访问 $url 完成验证"))
+            }
+            withTimeoutOrNull(180_000L) {
+                resultDeferred.await()
+            } ?: Result.failure(IllegalStateException("等待浏览器人机验证超时（3 分钟），请重新点击获取验证码"))
+        } finally {
+            thread(name = "TcastCaptchaServerStop", isDaemon = true) {
+                runCatching { server.stop(200, 600) }
+            }
+        }
+    }
+
+    private fun buildDesktopYiDunHtml(captchaId: String, nonce: String): String {
+        val minuteStamp = System.currentTimeMillis() / 60_000L
+        return """
+            <!DOCTYPE html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="UTF-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <title>TcastDeck · 网易易盾安全验证</title>
+              <script src="https://cstaticdun.126.net/load.min.js?t=$minuteStamp"></script>
+              <style>
+                * { box-sizing: border-box; margin: 0; padding: 0; }
+                body {
+                  min-height: 100vh;
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  background: #F5F7FC;
+                  color: #0F172A;
+                  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+                  padding: 20px;
+                }
+                .card {
+                  width: 100%;
+                  max-width: 400px;
+                  background: #FFFFFF;
+                  border: 1px solid #E7EEF8;
+                  border-radius: 24px;
+                  padding: 26px 24px;
+                  box-shadow: 0 10px 30px rgba(29, 78, 216, 0.08);
+                  text-align: center;
+                }
+                .badge {
+                  display: inline-block;
+                  padding: 5px 12px;
+                  border-radius: 999px;
+                  background: rgba(29, 78, 216, 0.10);
+                  color: #1D4ED8;
+                  font-size: 12px;
+                  font-weight: 600;
+                  margin-bottom: 12px;
+                }
+                h1 { font-size: 18px; margin-bottom: 6px; }
+                .sub { font-size: 13px; color: #64748B; margin-bottom: 18px; line-height: 1.5; }
+                #captcha { display: flex; justify-content: center; min-height: 200px; align-items: center; }
+                .status { margin-top: 14px; font-size: 13px; color: #0E7490; min-height: 20px; }
+                .status.err { color: #DC2626; }
+                .status.ok { color: #16A34A; font-weight: 600; }
+                .btn {
+                  margin-top: 16px;
+                  padding: 9px 18px;
+                  border-radius: 999px;
+                  border: 1px solid #CBD5E1;
+                  background: #FFFFFF;
+                  color: #475569;
+                  font-size: 13px;
+                  cursor: pointer;
+                }
+                .btn:hover { background: #F8FAFC; }
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <div class="badge">TcastDeck · TCL 账号登录</div>
+                <h1>请完成安全滑块验证</h1>
+                <p class="sub">验证通过后将自动发送短信验证码，无需手动复制任何内容。</p>
+                <div id="captcha">正在加载网易易盾验证码...</div>
+                <div id="status" class="status"></div>
+                <button id="cancelBtn" class="btn" type="button">取消验证</button>
+              </div>
+              <script>
+                (function () {
+                  var nonce = "$nonce";
+                  var captchaId = "$captchaId";
+                  var submitted = false;
+                  var statusEl = document.getElementById("status");
+                  var cancelBtn = document.getElementById("cancelBtn");
+
+                  function postCallback(payload, onDone) {
+                    if (submitted) return;
+                    submitted = true;
+                    payload.nonce = nonce;
+                    fetch("/callback", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(payload)
+                    }).then(function () {
+                      if (onDone) onDone();
+                    }).catch(function () {
+                      if (onDone) onDone();
+                    });
+                  }
+
+                  cancelBtn.addEventListener("click", function () {
+                    statusEl.textContent = "已取消验证，可关闭此标签页。";
+                    statusEl.className = "status";
+                    postCallback({ cancelled: true }, function () {
+                      window.close();
+                    });
+                  });
+
+                  if (typeof window.initNECaptcha !== "function") {
+                    statusEl.textContent = "易盾验证脚本加载失败，请检查网络后重试。";
+                    statusEl.className = "status err";
+                    postCallback({ error: "无法加载网易易盾前端验证脚本 (cstaticdun.126.net)" });
+                    return;
+                  }
+
+                  window.initNECaptcha({
+                    captchaId: captchaId,
+                    element: "#captcha",
+                    mode: "embed",
+                    width: "320px",
+                    lang: "zh-CN",
+                    onVerify: function (err, data) {
+                      if (err) {
+                        statusEl.textContent = "未通过验证，请重新滑动。";
+                        statusEl.className = "status err";
+                        return;
+                      }
+                      if (data && data.validate) {
+                        statusEl.textContent = "验证通过！已自动回传至 TcastDeck，您可以关闭此页面。";
+                        statusEl.className = "status ok";
+                        cancelBtn.style.display = "none";
+                        postCallback({ validate: data.validate });
+                      }
+                    }
+                  }, function onload() {
+                    statusEl.textContent = "";
+                  }, function onerror(err) {
+                    var msg = (err && err.message) ? err.message : "易盾验证码初始化失败";
+                    statusEl.textContent = msg;
+                    statusEl.className = "status err";
+                    postCallback({ error: msg });
+                  });
+                })();
+              </script>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
+    actual suspend fun cloudSendSmsVerifyCode(phone: String, validate: String): Result<Unit> =
+        TclCloudApiClient.sendSmsVerifyCode(phone, validate, getClientDeviceId())
+
+    actual suspend fun cloudLoginWithSmsCode(phone: String, code: String): Result<TclAccountSession> =
+        TclCloudApiClient.loginWithSmsCode(phone, code, getClientDeviceId())
 
     actual suspend fun cloudLoginWithPassword(phone: String, password: String): Result<TclAccountSession> =
         TclCloudApiClient.loginWithPassword(phone, password, getClientDeviceId())
