@@ -120,8 +120,9 @@ actual object PlatformBridge {
         port: Int,
         onMessage: (String) -> Unit,
         onDisconnected: (String) -> Unit,
-        onLog: (String) -> Unit
-    ): Result<TcpSession> = JvmTcastCore.connectTcp(ip, port, onMessage, onDisconnected, onLog)
+        onLog: (String) -> Unit,
+        connectTimeoutMs: Int
+    ): Result<TcpSession> = JvmTcastCore.connectTcp(ip, port, onMessage, onDisconnected, onLog, connectTimeoutMs)
 
     actual fun createApkHttpServer(): ApkHttpServer = KtorApkHttpServer()
 
