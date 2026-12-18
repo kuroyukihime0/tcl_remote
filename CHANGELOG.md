@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-18
+
+### Added
+- **「点亮电视」三模智能唤醒（TCP 6553 直连电源键优先，自动回退红外 / WOL）**：
+  - 针对电视浅待机 / 息屏状态下 UDP `6537` 广播停发但 TCP `6553` 仍存活的场景，「点亮电视」现优先跳过扫描，直接快速探测已记忆电视 `IP:6553`（1.8 秒连接超时 + 2 秒 `159>>` 握手超时）；
+  - 直连并握手成功后保留会话，立即发送局域网电源键指令 `149>>20` 点亮电视，并自动跳过红外发射以避免触发两次电源键（亮屏又关屏）；
+  - 当 `6553` 不可达（深度休眠或关机）时保持断开状态不弹错误横幅，无缝自动回退至 38kHz 红外 `213` + 局域网 WOL 魔术包并开启后台发现；
+  - 在「遥控器」未连接横幅与「设备中心」已记忆设备卡片中，仅记忆电视 IP 时同样开放「点亮电视」入口并展示对应的多模唤醒提示。
+
 ## [1.8.0] - 2026-12-14
 
 ### Added
@@ -183,7 +192,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.0...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.1...develop
+[1.8.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.1...v1.7.2
