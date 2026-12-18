@@ -334,7 +334,7 @@ fun DevicesScreen(
         val remembered = state.rememberedDevice
         val connectedIp = (state.connectionState as? ConnectionState.Connected)?.device?.ip
         val isConnectingRemembered = (state.connectionState as? ConnectionState.Connecting)?.ip == remembered?.ip
-        val canWakeRemembered = remembered != null && (remembered.mac.isNotBlank() || state.hasIrEmitter)
+        val canWakeRemembered = remembered != null && (remembered.ip.isNotBlank() || remembered.mac.isNotBlank() || state.hasIrEmitter)
         if (remembered != null && remembered.ip != connectedIp) {
             item(span = { GridItemSpan(columns) }) {
                 SoftCard(radius = TcastRadii.lg) {

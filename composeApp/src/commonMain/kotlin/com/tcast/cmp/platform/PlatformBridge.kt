@@ -59,7 +59,8 @@ expect object PlatformBridge {
         port: Int,
         onMessage: (String) -> Unit,
         onDisconnected: (String) -> Unit,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        connectTimeoutMs: Int = 5000
     ): Result<TcpSession>
     fun createApkHttpServer(): ApkHttpServer
     fun pickLocalApk(onSelected: (LocalApkItem?) -> Unit)

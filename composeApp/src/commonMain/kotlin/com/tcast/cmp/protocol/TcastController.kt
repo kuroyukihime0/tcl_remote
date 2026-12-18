@@ -446,181 +446,20 @@ class TcastController {
         if (!isAuto) {
             userDisconnectedThisSession = false
             autoReconnectFailures = 0
+            wakeTvJob?.cancel()
         }
         val myGen = connectionGen.updateAndGet { it + 1L }
         connectJob?.cancel()
         val job = scope.launch {
             connectMutex.withLock {
-                if (myGen != connectionGen.value) return@withLock
-                var establishedSession: TcpSession? = null
-                try {
-                    disconnectInternal(silent = true, byUser = false)
-                    negotiatedCryptoMode = CryptoMode.Plain
-                    _uiState.update {
-                        it.copy(connectionState = ConnectionState.Connecting(device.ip, device.name))
-                    }
-                    appendLog(
-                        LogDirection.SYS,
-                        if (isAuto) "自动回连 TCP 长连接" else "正在建立 TCP 长连接",
-                        "${device.ip}:${TcastFraming.TCP_CONTROL_PORT}"
-                    )
-
-                    val handshakeWaiter = CompletableDeferred<TcastCommands.ParsedResponse.Handshake>()
-                    pendingHandshake = handshakeWaiter
-
-                    val result = PlatformBridge.connectTcp(
-                        ip = device.ip,
-                        port = TcastFraming.TCP_CONTROL_PORT,
-                        onMessage = { raw ->
-                            if (myGen == connectionGen.value) {
-                                handleIncomingMessage(device, myGen, raw)
-                            }
-                        },
-                        onDisconnected = { reason ->
-                            // Complete handshake exceptionally instead of cancel so autoReconnectFailures updates
-                            if (!handshakeWaiter.isCompleted) {
-                                handshakeWaiter.completeExceptionally(IllegalStateException(reason))
-                            }
-                            scope.launch {
-                                connectMutex.withLock {
-                                    if (myGen != connectionGen.value || tcpSession == null) return@withLock
-                                    pendingHandshake = null
-                                    heartbeatJob?.cancel()
-                                    heartbeatJob = null
-                                    tvAppsTimeoutJob?.cancel()
-                                    tvAppsTimeoutJob = null
-                                    tcpSession = null
-                                    drainPendingCommands()
-                                    failActiveApkPushes()
-                                    _uiState.update {
-                                        it.copy(
-                                            connectionState = ConnectionState.Disconnected,
-                                            tvApps = emptyList(),
-                                            isLoadingTvApps = false
-                                        )
-                                    }
-                                    emitToast("设备连接已断开：$reason")
-                                    appendLog(LogDirection.ERR, "TCP 连接已断开", reason)
-                                }
-                            }
-                        },
-                        onLog = { msg -> appendLog(LogDirection.SYS, msg) }
-                    )
-
-                    if (!isActive || myGen != connectionGen.value) {
-                        result.getOrNull()?.close()
-                        return@withLock
-                    }
-
-                    result.onSuccess { session ->
-                        establishedSession = session
-                        tcpSession = session
-                        appendLog(LogDirection.TX, "发送 159 协议握手包", TcastFraming.HANDSHAKE_COMMAND)
-                        val sendResult = session.sendCommand(TcastFraming.HANDSHAKE_COMMAND, encrypt = false)
-                        if (sendResult.isFailure) {
-                            val err = sendResult.exceptionOrNull()?.message ?: "握手发送失败"
-                            failConnect(session, device, err, isAuto, "159 握手发送失败")
-                            establishedSession = null
-                            return@onSuccess
-                        }
-
-                        val handshake = try {
-                            withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
-                                handshakeWaiter.await()
-                            }
-                        } catch (e: Exception) {
-                            if (e is CancellationException) throw e
-                            failConnect(
-                                session = session,
-                                device = device,
-                                err = e.message ?: "握手期间电视断开连接",
-                                isAuto = isAuto,
-                                logTitle = "159 握手中断"
-                            )
-                            establishedSession = null
-                            return@onSuccess
-                        }
-                        pendingHandshake = null
-
-                        if (handshake == null) {
-                            failConnect(
-                                session = session,
-                                device = device,
-                                err = "等待电视 159 握手响应超时 (5s)",
-                                isAuto = isAuto,
-                                logTitle = "159 握手超时"
-                            )
-                            establishedSession = null
-                            return@onSuccess
-                        }
-
-                        negotiatedCryptoMode = handshake.cryptoMode
-                        session.setCryptoMode(handshake.cryptoMode)
-                        autoReconnectFailures = 0
-                        val bestMac = handshake.info.activeMac.ifBlank { handshake.info.mac }.ifBlank { device.mac }
-                        val effectiveDevice = if (bestMac.isNotBlank() && bestMac != device.mac) {
-                            device.copy(mac = bestMac)
-                        } else {
-                            device
-                        }
-                        PlatformBridge.saveRememberedDevice(effectiveDevice)
-                        _uiState.update {
-                            it.copy(
-                                rememberedDevice = effectiveDevice,
-                                connectionState = ConnectionState.Connected(
-                                    device = effectiveDevice,
-                                    cryptoMode = negotiatedCryptoMode,
-                                    handshakeInfo = handshake.raw,
-                                    handshake = handshake.info
-                                )
-                            )
-                        }
-                        emitToast(
-                            if (isAuto) "已自动回连 ${effectiveDevice.name}"
-                            else "已连接 ${effectiveDevice.name}（${negotiatedCryptoMode.label}）"
-                        )
-                        appendLog(
-                            LogDirection.SYS,
-                            "159 握手成功，已记忆设备",
-                            buildString {
-                                append("${effectiveDevice.name} (${effectiveDevice.ip}) · 加密模式=${negotiatedCryptoMode.label}")
-                                if (handshake.info.tvDeviceId.isNotBlank()) {
-                                    append(" · tvDeviceId=${handshake.info.tvDeviceId}")
-                                }
-                                if (handshake.info.clientType.isNotBlank()) {
-                                    append(" · 机型=${handshake.info.clientType}")
-                                }
-                            }
-                        )
-
-                        val phoneName = effectiveDeviceName()
-                        sendRawCommand(
-                            rawCommand = TcastCommands.promptPhoneConnected(phoneName),
-                            label = "通知电视手机已连接 ($phoneName)"
-                        )
-
-                        startHeartbeatLoop(session, myGen)
-                    }.onFailure { err ->
-                        pendingHandshake = null
-                        val msg = err.message ?: "无法连接到 ${device.ip}:${TcastFraming.TCP_CONTROL_PORT}"
-                        if (isAuto) autoReconnectFailures++
-                        _uiState.update {
-                            it.copy(
-                                connectionState = if (isAuto) ConnectionState.Disconnected else ConnectionState.Error(msg, device.ip)
-                            )
-                        }
-                        if (!isAuto) emitToast("连接失败：$msg")
-                        appendLog(LogDirection.ERR, if (isAuto) "自动回连失败" else "TCP 连接失败", msg)
-                    }
-                } catch (ce: CancellationException) {
-                    establishedSession?.let {
-                        if (tcpSession === it) tcpSession = null
-                        it.close()
-                    }
-                    pendingHandshake?.cancel()
-                    pendingHandshake = null
-                    throw ce
-                }
+                connectAndHandshakeLocked(
+                    device = device,
+                    myGen = myGen,
+                    isAuto = isAuto,
+                    isWakeProbe = false,
+                    connectTimeoutMs = TCP_CONNECT_TIMEOUT_MS,
+                    handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS
+                )
             }
         }
         if (isAuto) {
@@ -629,11 +468,216 @@ class TcastController {
         connectJob = job
     }
 
+    private suspend fun CoroutineScope.connectAndHandshakeLocked(
+        device: TcastDevice,
+        myGen: Long,
+        isAuto: Boolean,
+        isWakeProbe: Boolean,
+        connectTimeoutMs: Int,
+        handshakeTimeoutMs: Long
+    ): Boolean {
+        if (myGen != connectionGen.value) return false
+        var establishedSession: TcpSession? = null
+        try {
+            disconnectInternal(silent = true, byUser = false)
+            negotiatedCryptoMode = CryptoMode.Plain
+            _uiState.update {
+                it.copy(connectionState = ConnectionState.Connecting(device.ip, device.name))
+            }
+            appendLog(
+                LogDirection.SYS,
+                when {
+                    isWakeProbe -> "尝试直连 TCP 6553 唤醒电视"
+                    isAuto -> "自动回连 TCP 长连接"
+                    else -> "正在建立 TCP 长连接"
+                },
+                "${device.ip}:${TcastFraming.TCP_CONTROL_PORT}"
+            )
+
+            val handshakeWaiter = CompletableDeferred<TcastCommands.ParsedResponse.Handshake>()
+            pendingHandshake = handshakeWaiter
+
+            val result = PlatformBridge.connectTcp(
+                ip = device.ip,
+                port = TcastFraming.TCP_CONTROL_PORT,
+                connectTimeoutMs = connectTimeoutMs,
+                onMessage = { raw ->
+                    if (myGen == connectionGen.value) {
+                        handleIncomingMessage(device, myGen, raw)
+                    }
+                },
+                onDisconnected = { reason ->
+                    // Complete handshake exceptionally instead of cancel so autoReconnectFailures updates
+                    if (!handshakeWaiter.isCompleted) {
+                        handshakeWaiter.completeExceptionally(IllegalStateException(reason))
+                    }
+                    scope.launch {
+                        connectMutex.withLock {
+                            if (myGen != connectionGen.value || tcpSession == null) return@withLock
+                            pendingHandshake = null
+                            heartbeatJob?.cancel()
+                            heartbeatJob = null
+                            tvAppsTimeoutJob?.cancel()
+                            tvAppsTimeoutJob = null
+                            tcpSession = null
+                            drainPendingCommands()
+                            failActiveApkPushes()
+                            _uiState.update {
+                                it.copy(
+                                    connectionState = ConnectionState.Disconnected,
+                                    tvApps = emptyList(),
+                                    isLoadingTvApps = false
+                                )
+                            }
+                            emitToast("设备连接已断开：$reason")
+                            appendLog(LogDirection.ERR, "TCP 连接已断开", reason)
+                        }
+                    }
+                },
+                onLog = { msg -> appendLog(LogDirection.SYS, msg) }
+            )
+
+            if (!isActive || myGen != connectionGen.value) {
+                result.getOrNull()?.close()
+                return false
+            }
+
+            val session = result.getOrElse { err ->
+                pendingHandshake = null
+                val msg = err.message ?: "无法连接到 ${device.ip}:${TcastFraming.TCP_CONTROL_PORT}"
+                if (isAuto && !isWakeProbe) autoReconnectFailures++
+                _uiState.update {
+                    it.copy(
+                        connectionState = if (isAuto || isWakeProbe) {
+                            ConnectionState.Disconnected
+                        } else {
+                            ConnectionState.Error(msg, device.ip)
+                        }
+                    )
+                }
+                if (!isAuto && !isWakeProbe) emitToast("连接失败：$msg")
+                appendLog(
+                    if (isWakeProbe) LogDirection.SYS else LogDirection.ERR,
+                    when {
+                        isWakeProbe -> "直连 6553 不可达，准备回退红外/WOL"
+                        isAuto -> "自动回连失败"
+                        else -> "TCP 连接失败"
+                    },
+                    msg
+                )
+                return false
+            }
+
+            establishedSession = session
+            tcpSession = session
+            appendLog(LogDirection.TX, "发送 159 协议握手包", TcastFraming.HANDSHAKE_COMMAND)
+            val sendResult = session.sendCommand(TcastFraming.HANDSHAKE_COMMAND, encrypt = false)
+            if (sendResult.isFailure) {
+                val err = sendResult.exceptionOrNull()?.message ?: "握手发送失败"
+                failConnect(session, device, err, isAuto = isAuto, isWakeProbe = isWakeProbe, logTitle = "159 握手发送失败")
+                establishedSession = null
+                return false
+            }
+
+            val handshake = try {
+                withTimeoutOrNull(handshakeTimeoutMs) {
+                    handshakeWaiter.await()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                failConnect(
+                    session = session,
+                    device = device,
+                    err = e.message ?: "握手期间电视断开连接",
+                    isAuto = isAuto,
+                    isWakeProbe = isWakeProbe,
+                    logTitle = "159 握手中断"
+                )
+                establishedSession = null
+                return false
+            }
+            pendingHandshake = null
+
+            if (handshake == null) {
+                val timeoutSec = (handshakeTimeoutMs / 1000L).coerceAtLeast(1L)
+                failConnect(
+                    session = session,
+                    device = device,
+                    err = "等待电视 159 握手响应超时 (${timeoutSec}s)",
+                    isAuto = isAuto,
+                    isWakeProbe = isWakeProbe,
+                    logTitle = "159 握手超时"
+                )
+                establishedSession = null
+                return false
+            }
+
+            negotiatedCryptoMode = handshake.cryptoMode
+            session.setCryptoMode(handshake.cryptoMode)
+            autoReconnectFailures = 0
+            val bestMac = handshake.info.activeMac.ifBlank { handshake.info.mac }.ifBlank { device.mac }
+            val effectiveDevice = if (bestMac.isNotBlank() && bestMac != device.mac) {
+                device.copy(mac = bestMac)
+            } else {
+                device
+            }
+            PlatformBridge.saveRememberedDevice(effectiveDevice)
+            _uiState.update {
+                it.copy(
+                    rememberedDevice = effectiveDevice,
+                    connectionState = ConnectionState.Connected(
+                        device = effectiveDevice,
+                        cryptoMode = negotiatedCryptoMode,
+                        handshakeInfo = handshake.raw,
+                        handshake = handshake.info
+                    )
+                )
+            }
+            if (!isWakeProbe) {
+                emitToast(
+                    if (isAuto) "已自动回连 ${effectiveDevice.name}"
+                    else "已连接 ${effectiveDevice.name}（${negotiatedCryptoMode.label}）"
+                )
+            }
+            appendLog(
+                LogDirection.SYS,
+                "159 握手成功，已记忆设备",
+                buildString {
+                    append("${effectiveDevice.name} (${effectiveDevice.ip}) · 加密模式=${negotiatedCryptoMode.label}")
+                    if (handshake.info.tvDeviceId.isNotBlank()) {
+                        append(" · tvDeviceId=${handshake.info.tvDeviceId}")
+                    }
+                    if (handshake.info.clientType.isNotBlank()) {
+                        append(" · 机型=${handshake.info.clientType}")
+                    }
+                }
+            )
+
+            val phoneName = effectiveDeviceName()
+            sendRawCommand(
+                rawCommand = TcastCommands.promptPhoneConnected(phoneName),
+                label = "通知电视手机已连接 ($phoneName)"
+            )
+
+            startHeartbeatLoop(session, myGen)
+            return true
+        } catch (ce: CancellationException) {
+            establishedSession?.let {
+                if (tcpSession === it) tcpSession = null
+                it.close()
+            }
+            pendingHandshake?.cancel()
+            pendingHandshake = null
+            throw ce
+        }
+    }
+
     private fun failConnect(
         session: TcpSession,
         device: TcastDevice,
         err: String,
         isAuto: Boolean,
+        isWakeProbe: Boolean = false,
         logTitle: String
     ) {
         // Invalidate current generation so any queued onDisconnected callback cannot overwrite Error state
@@ -641,18 +685,20 @@ class TcastController {
         pendingHandshake = null
         if (tcpSession === session) tcpSession = null
         session.close()
-        if (isAuto) autoReconnectFailures++
+        val silent = isAuto || isWakeProbe
+        if (isAuto && !isWakeProbe) autoReconnectFailures++
         _uiState.update {
             it.copy(
-                connectionState = if (isAuto) ConnectionState.Disconnected else ConnectionState.Error(err, device.ip)
+                connectionState = if (silent) ConnectionState.Disconnected else ConnectionState.Error(err, device.ip)
             )
         }
-        if (!isAuto) emitToast("$logTitle：$err")
-        appendLog(LogDirection.ERR, logTitle, err)
+        if (!silent) emitToast("$logTitle：$err")
+        appendLog(if (isWakeProbe) LogDirection.SYS else LogDirection.ERR, logTitle, err)
     }
 
     fun disconnect() {
         userDisconnectedThisSession = true
+        wakeTvJob?.cancel()
         val myGen = connectionGen.updateAndGet { it + 1L }
         connectJob?.cancel()
         connectJob = scope.launch {
@@ -912,21 +958,58 @@ class TcastController {
 
     fun wakeUpTv(target: TcastDevice? = null) {
         if (_uiState.value.isWakingTv) return
-        val device = target
-            ?: _uiState.value.rememberedDevice
-            ?: (_uiState.value.connectionState as? ConnectionState.Connected)?.device
-        val hasIr = PlatformBridge.hasIrEmitter
-        val mac = device?.mac?.trim().orEmpty()
-        val hasWolMac = mac.isNotEmpty()
-        if (!hasIr && !hasWolMac) {
-            emitToast("本机无红外发射器且暂无已记忆电视 MAC，请先连接电视一次")
+        val connected = _uiState.value.connectionState as? ConnectionState.Connected
+        if (connected != null && (target == null || target.ip == connected.device.ip)) {
+            sendRawCommand(TcastCommands.keyCode(RemoteKey.Power), label = "电源点亮指令 (149>>20)")
+            emitToast("已向「${connected.device.name}」发送电源键 (149>>20)")
             return
         }
 
+        val device = target
+            ?: _uiState.value.rememberedDevice
+            ?: connected?.device
+        val targetIp = device?.ip?.trim().orEmpty()
+        val hasTargetIp = isValidIpv4(targetIp)
+        val hasIr = PlatformBridge.hasIrEmitter
+        val mac = device?.mac?.trim().orEmpty()
+        val hasWolMac = mac.isNotEmpty()
+        if (!hasTargetIp && !hasIr && !hasWolMac) {
+            emitToast("本机无红外发射器且暂无已记忆电视 IP/MAC，请先连接或手动添加电视")
+            return
+        }
+
+        userDisconnectedThisSession = false
+        autoReconnectFailures = 0
         _uiState.update { it.copy(isWakingTv = true) }
         wakeTvJob?.cancel()
         wakeTvJob = scope.launch {
             try {
+                // 1) Fast-probe direct TCP 6553 when we know the TV's IP (handles shallow standby where UDP discovery sleeps)
+                if (hasTargetIp && device != null) {
+                    val myGen = connectionGen.updateAndGet { it + 1L }
+                    connectJob?.cancel()
+                    val connectedNow = connectMutex.withLock {
+                        connectAndHandshakeLocked(
+                            device = device,
+                            myGen = myGen,
+                            isAuto = false,
+                            isWakeProbe = true,
+                            connectTimeoutMs = WAKE_TCP_CONNECT_TIMEOUT_MS,
+                            handshakeTimeoutMs = WAKE_HANDSHAKE_TIMEOUT_MS
+                        )
+                    }
+                    if (connectedNow) {
+                        sendRawCommand(TcastCommands.keyCode(RemoteKey.Power), label = "直连唤醒电源键 (149>>20)")
+                        val connectedName = (_uiState.value.connectionState as? ConnectionState.Connected)
+                            ?.device?.name?.takeIf { it.isNotBlank() }
+                            ?: device.name.ifBlank { targetIp }
+                        emitToast("已直连「$connectedName」并发送电源点亮指令 (149>>20)")
+                        // Skip IR fallback to prevent double-toggling Power (ON -> OFF)
+                        return@launch
+                    }
+                }
+
+                // 2) TCP 6553 unreachable (deep standby / powered off) -> fall back to 38kHz IR + WOL Magic Packet
                 var irSent = false
                 var wolSent = false
                 var wolError: String? = null
@@ -961,11 +1044,28 @@ class TcastController {
                     }
                 }
 
-                val targetLabel = device?.name?.takeIf { it.isNotBlank() } ?: mac.ifBlank { "电视" }
+                val targetLabel = device?.name?.takeIf { it.isNotBlank() }
+                    ?: targetIp.ifBlank { mac.ifBlank { "电视" } }
                 val message = when {
-                    irSent && wolSent -> "已同时发射红外电源信号并向「$targetLabel」发送 WOL 唤醒包"
-                    irSent -> "已发射红外电源信号（请将手机红外口对准电视）"
-                    wolSent -> "已向「$targetLabel」发送 WOL 网络唤醒包（需电视开启快速开机/网络待机）"
+                    irSent && wolSent -> if (hasTargetIp) {
+                        "电视 6553 离线，已回退红外电源信号并向「$targetLabel」发送 WOL 唤醒包"
+                    } else {
+                        "已同时发射红外电源信号并向「$targetLabel」发送 WOL 唤醒包"
+                    }
+                    irSent -> if (hasTargetIp) {
+                        "电视 6553 离线，已回退发射红外电源信号（请将手机红外口对准电视）"
+                    } else {
+                        "已发射红外电源信号（请将手机红外口对准电视）"
+                    }
+                    wolSent -> if (hasTargetIp) {
+                        "电视 6553 离线，已向「$targetLabel」发送 WOL 网络唤醒包（需电视开启网络待机）"
+                    } else {
+                        "已向「$targetLabel」发送 WOL 网络唤醒包（需电视开启快速开机/网络待机）"
+                    }
+                    hasTargetIp && !hasIr && !hasWolMac ->
+                        "直连 $targetIp:6553 无响应（电视可能已深度关机），且本机无红外/MAC，请用遥控器开机"
+                    hasTargetIp ->
+                        "直连 $targetIp:6553 无响应，且回退唤醒失败：${wolError ?: "红外发射不可用"}"
                     else -> "唤醒电视失败：${wolError ?: "红外发射不可用"}"
                 }
                 emitToast(message)
@@ -2566,7 +2666,10 @@ class TcastController {
     }
 
     companion object {
+        private const val TCP_CONNECT_TIMEOUT_MS = 5_000
         private const val HANDSHAKE_TIMEOUT_MS = 5_000L
+        private const val WAKE_TCP_CONNECT_TIMEOUT_MS = 1_800
+        private const val WAKE_HANDSHAKE_TIMEOUT_MS = 2_000L
         private const val HEARTBEAT_INTERVAL_MS = 5_000L
         private const val COMMAND_THROTTLE_MS = 40L
         private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
