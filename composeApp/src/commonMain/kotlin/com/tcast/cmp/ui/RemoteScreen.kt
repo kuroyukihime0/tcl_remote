@@ -135,8 +135,9 @@ fun RemoteScreen(
     val isConnected = state.connectionState is ConnectionState.Connected
     val isIrMode = !isConnected && state.hasIrEmitter
     val remembered = state.rememberedDevice
+    val hasTargetIp = remembered != null && remembered.ip.isNotBlank()
     val hasWolTarget = remembered != null && remembered.mac.isNotBlank()
-    val canWake = state.hasIrEmitter || hasWolTarget
+    val canWake = state.hasIrEmitter || hasWolTarget || hasTargetIp
     val hapticEnabled = state.settings.hapticFeedbackEnabled
 
     val triggerKey: (RemoteKey) -> Unit = { key ->
@@ -192,8 +193,10 @@ fun RemoteScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = when {
-                                    isIrMode && hasWolTarget -> "红外遥控就绪 · 支持双模唤醒"
+                                    isIrMode && (hasTargetIp || hasWolTarget) -> "红外就绪 · 支持多模点亮"
                                     isIrMode -> "红外遥控模式已就绪"
+                                    hasTargetIp && hasWolTarget -> "电视未连接 · 支持直连与 WOL 点亮"
+                                    hasTargetIp -> "电视未连接 · 支持直连 6553 点亮"
                                     else -> "电视未连接 · 支持网络唤醒"
                                 },
                                 fontSize = 14.sp,
@@ -204,10 +207,18 @@ fun RemoteScreen(
                             )
                             Text(
                                 text = when {
+                                    isIrMode && hasTargetIp && hasWolTarget ->
+                                        "优先直连「${remembered?.name}」6553 发电源键，离线时自动回退 38kHz 红外与 WOL 唤醒"
+                                    isIrMode && hasTargetIp ->
+                                        "优先直连「${remembered?.name}」6553 发电源键，离线时自动回退 38kHz 红外点亮"
                                     isIrMode && hasWolTarget ->
                                         "未连 Wi-Fi 时自动使用 38kHz 红外遥控；点击「点亮电视」将同时发红外与 WOL 唤醒「${remembered?.name}」"
                                     isIrMode ->
                                         "本机内置红外发射器，对准电视即可直接遥控或点亮开机"
+                                    hasTargetIp && hasWolTarget ->
+                                        "已记忆「${remembered?.name}」(${remembered?.ip})，优先直连 6553 发电源键，离线时回退 WOL 唤醒"
+                                    hasTargetIp ->
+                                        "已记忆「${remembered?.name}」(${remembered?.ip})，将跳过搜索直接探测 TCP 6553 并发送电源键"
                                     else ->
                                         "已记忆「${remembered?.name}」(${remembered?.mac})，可发送 WOL 魔术包尝试唤醒"
                                 },
@@ -274,7 +285,7 @@ fun RemoteScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "未连接电视，点击进入设备中心连接（连接一次后即可支持 WOL 唤醒）",
+                            text = "未连接电视，点击进入设备中心连接（连接一次后即可支持直连点亮与 WOL 唤醒）",
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
                             color = ext.textSecondary,

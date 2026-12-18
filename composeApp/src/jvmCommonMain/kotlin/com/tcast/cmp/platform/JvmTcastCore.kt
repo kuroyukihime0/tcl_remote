@@ -258,7 +258,8 @@ object JvmTcastCore {
         port: Int,
         onMessage: (String) -> Unit,
         onDisconnected: (String) -> Unit,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        connectTimeoutMs: Int = 5000
     ): Result<TcpSession> = withContext(Dispatchers.IO) {
         val socket = Socket()
         val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
@@ -270,7 +271,7 @@ object JvmTcastCore {
             runSuspendCatching {
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
-                socket.connect(InetSocketAddress(ip, port), 5000)
+                socket.connect(InetSocketAddress(ip, port), connectTimeoutMs.coerceAtLeast(300))
 
                 val closed = AtomicBoolean(false)
                 val cryptoModeRef = AtomicReference(CryptoMode.Plain)
