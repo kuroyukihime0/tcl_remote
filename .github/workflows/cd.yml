@@ -184,11 +184,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            os_label: macOS-arm64
-            gradle_task: :composeApp:packageDmg
-            ext: dmg
-            out_dir: composeApp/build/compose/binaries/main/dmg
           - os: ubuntu-latest
             os_label: Linux-x64
             gradle_task: :composeApp:packageDeb
@@ -241,10 +236,60 @@ jobs:
           path: dist/desktop/*
           if-no-files-found: error
 
+  build-macos:
+    name: Build Desktop (macOS-arm64)
+    needs: resolve-version
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21 (with jpackage)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build macOS DMG installer
+        shell: bash
+        run: |
+          chmod +x ./gradlew || true
+          ./gradlew :composeApp:packageDmg \
+            -PappVersion="${{ needs.resolve-version.outputs.version }}" \
+            --no-daemon
+
+      - name: Stage macOS artifact
+        shell: bash
+        run: |
+          mkdir -p dist/desktop
+          VER="${{ needs.resolve-version.outputs.version }}"
+          FILE=$(find "composeApp/build/compose/binaries/main/dmg" -maxdepth 2 -type f -name "*.dmg" | head -n 1)
+          if [ -z "$FILE" ]; then
+            echo "No .dmg artifact found under composeApp/build/compose/binaries/main/dmg"
+            exit 1
+          fi
+          cp "$FILE" "dist/desktop/TcastDeck-macOS-arm64-${VER}.dmg"
+          ls -lh dist/desktop
+
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: TcastDeck-macOS-arm64
+          path: dist/desktop/*
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [resolve-version, build-android, build-desktop]
-    if: needs.resolve-version.outputs.should_release == 'true'
+    needs: [resolve-version, build-android, build-desktop, build-macos]
+    if: >-
+      always() &&
+      needs.resolve-version.outputs.should_release == 'true' &&
+      needs.resolve-version.result == 'success' &&
+      needs.build-android.result == 'success' &&
+      needs.build-desktop.result == 'success'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -257,6 +302,16 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Verify staged artifacts & note macOS build status
+        shell: bash
+        env:
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+        run: |
+          ls -lh release-assets
+          if [ "${MACOS_RESULT}" != "success" ]; then
+            echo "::warning::macOS build finished with status '${MACOS_RESULT}'; publishing Android, Linux, and Windows artifacts without blocking release."
+          fi
 
       - name: Generate SHA256 checksums
         shell: bash
