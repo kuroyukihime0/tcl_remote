@@ -94,6 +94,12 @@ object JvmTcastCore {
         "bridge", "awdl", "llw", "p2p", "rmnet", "ccmni", "lo"
     )
 
+    private val excludedDisplayNameKeywords = listOf(
+        "hyper-v", "wsl", "vmware", "virtualbox", "wintun",
+        "wireguard", "tailscale", "tap-windows", "bluetooth",
+        "clash", "zerotier", "hamachi", "loopback", "teredo"
+    )
+
     private fun interfacePriority(name: String): Int {
         val lower = name.lowercase(Locale.ROOT)
         return when {
@@ -112,6 +118,8 @@ object JvmTcastCore {
                 if (!ni.isUp || ni.isLoopback || ni.isVirtual) continue
                 val lowerName = ni.name.orEmpty().lowercase(Locale.ROOT)
                 if (excludedInterfacePrefixes.any { lowerName.startsWith(it) }) continue
+                val lowerDisplay = ni.displayName.orEmpty().lowercase(Locale.ROOT)
+                if (excludedDisplayNameKeywords.any { lowerDisplay.contains(it) }) continue
                 for (ifAddr in ni.interfaceAddresses) {
                     val addr = ifAddr.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
@@ -357,6 +365,12 @@ object JvmTcastCore {
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
                 socket.connect(InetSocketAddress(ip, port), connectTimeoutMs.coerceAtLeast(300))
+                // Detach connect-phase cancel hook before creating reader thread so cancellation races cannot fire spurious onDisconnected
+                cancelHandle.dispose()
+                if (!currentCoroutineContext().isActive) {
+                    runCatching { socket.close() }
+                    throw CancellationException("TCP 连接已取消")
+                }
 
                 val closed = AtomicBoolean(false)
                 val cryptoModeRef = AtomicReference(CryptoMode.Plain)
@@ -620,12 +634,14 @@ object JvmTcastCore {
             val tmpFile = File(targetDir, "${UUID.randomUUID()}_$safeName.part")
             partFile = tmpFile
 
+            val coroutineJob = currentCoroutineContext().job
             val conn = openHttpsWithRedirects(
                 initialUrl = cleanUrl,
                 currentVersion = currentVersion,
                 connectTimeoutMs = 15_000,
                 readTimeoutMs = 30_000,
-                activeConnRef = activeConnRef
+                activeConnRef = activeConnRef,
+                isCancelled = { !coroutineJob.isActive }
             )
             val actualSha256: String
             var downloaded = 0L
@@ -634,7 +650,8 @@ object JvmTcastCore {
                 if (code !in 200..299) {
                     error("下载安装包失败 (HTTP $code)")
                 }
-                val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSizeBytes.coerceAtLeast(0L)
+                val serverContentLen = conn.contentLengthLong
+                val contentLen = serverContentLen.takeIf { it > 0L } ?: expectedSizeBytes.coerceAtLeast(0L)
                 if (contentLen > MAX_UPDATE_APK_BYTES) {
                     error("安装包大小超过 256MB 安全上限")
                 }
@@ -673,6 +690,9 @@ object JvmTcastCore {
                 if (downloaded <= 0L) {
                     error("下载的安装包为空")
                 }
+                if (serverContentLen > 0L && downloaded != serverContentLen) {
+                    error("安装包下载不完整（已下载 $downloaded / 预期 $serverContentLen 字节），请重试")
+                }
                 onProgress(downloaded, downloaded)
                 actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
             } finally {
@@ -696,11 +716,22 @@ object JvmTcastCore {
                     sha256Url = cleanShaUrl,
                     assetName = fileName,
                     currentVersion = currentVersion,
-                    activeConnRef = activeConnRef
+                    activeConnRef = activeConnRef,
+                    isCancelled = { !coroutineJob.isActive }
                 )
-                if (expectedSha != null && !expectedSha.equals(actualSha256, ignoreCase = true)) {
+                if (!currentCoroutineContext().isActive) {
+                    throw CancellationException("已取消更新下载")
+                }
+                if (expectedSha == null) {
+                    error("无法拉取或匹配安装包 SHA-256 校验值，已拒绝安装，请稍后重试")
+                }
+                if (!expectedSha.equals(actualSha256, ignoreCase = true)) {
                     error("安装包 SHA-256 校验失败，文件可能已损坏，请重试")
                 }
+            }
+
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("已取消更新下载")
             }
 
             val finalFile = File(targetDir, safeName)
@@ -819,10 +850,14 @@ object JvmTcastCore {
         currentVersion: String,
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
-        activeConnRef: AtomicReference<HttpURLConnection?>
+        activeConnRef: AtomicReference<HttpURLConnection?>,
+        isCancelled: () -> Boolean = { false }
     ): HttpURLConnection {
         var currentUrl = initialUrl
         for (hop in 0..MAX_UPDATE_REDIRECTS) {
+            if (isCancelled()) {
+                throw CancellationException("已取消更新下载")
+            }
             val uri = URI.create(currentUrl)
             if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) {
                 error("拒绝不安全的非 HTTPS 下载地址")
@@ -859,18 +894,21 @@ object JvmTcastCore {
         sha256Url: String,
         assetName: String,
         currentVersion: String,
-        activeConnRef: AtomicReference<HttpURLConnection?>
+        activeConnRef: AtomicReference<HttpURLConnection?>,
+        isCancelled: () -> Boolean = { false }
     ): String? {
-        return runCatching {
+        if (isCancelled()) throw CancellationException("已取消更新下载")
+        return try {
             val conn = openHttpsWithRedirects(
                 initialUrl = sha256Url,
                 currentVersion = currentVersion,
                 connectTimeoutMs = 6_000,
                 readTimeoutMs = 8_000,
-                activeConnRef = activeConnRef
+                activeConnRef = activeConnRef,
+                isCancelled = isCancelled
             )
             try {
-                if (conn.responseCode !in 200..299) return@runCatching null
+                if (conn.responseCode !in 200..299) return null
                 val text = conn.inputStream.use { readStreamLimited(it, 256 * 1024).toString(Charsets.UTF_8) }
                 val targetBase = File(assetName).name
                 val lineRegex = Regex("""^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$""")
@@ -883,7 +921,12 @@ object JvmTcastCore {
                 activeConnRef.set(null)
                 runCatching { conn.disconnect() }
             }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            if (isCancelled()) throw CancellationException("已取消更新下载")
+            null
+        }
     }
 
     private fun requestGitHubApi(url: String, currentVersion: String): Pair<Int, String> {
@@ -1149,8 +1192,10 @@ class KtorApkHttpServer : ApkHttpServer {
     override suspend fun start(localIp: String): Int = startMutex.withLock {
         withContext(Dispatchers.IO) {
             hostIp = localIp
-            server?.let { return@withContext port }
-            val genBeforeStart = stopGeneration
+            val genBeforeStart = synchronized(serverLock) {
+                if (server != null) return@withContext port
+                stopGeneration
+            }
 
             val instance = JvmTcastCore.runSuspendCatching {
                 createAndStartServer(preferredPort = 18653)
@@ -1158,6 +1203,7 @@ class KtorApkHttpServer : ApkHttpServer {
                 createAndStartServer(preferredPort = 0)
             }
 
+            var stoppedInstance = false
             try {
                 val boundPort = instance.engine.resolvedConnectors().firstOrNull()?.port
                     ?: error("Ktor APK 服务器未能绑定监听端口")
@@ -1171,12 +1217,15 @@ class KtorApkHttpServer : ApkHttpServer {
                     }
                 }
                 if (abortedByStop) {
+                    stoppedInstance = true
                     runCatching { instance.stop(100, 300) }
                     error("Ktor APK 服务器在启动期间已停止")
                 }
                 boundPort
             } catch (t: Throwable) {
-                runCatching { instance.stop(100, 300) }
+                if (!stoppedInstance) {
+                    runCatching { instance.stop(100, 300) }
+                }
                 throw t
             }
         }

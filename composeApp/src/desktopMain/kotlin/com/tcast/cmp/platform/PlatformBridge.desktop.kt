@@ -77,7 +77,34 @@ actual object PlatformBridge {
         File(configDir, "cloud_account.properties")
     }
 
+    private val devicePropsLock = Any()
+    private val settingsPropsLock = Any()
     private val cloudPropsLock = Any()
+
+    private fun storePropertiesAtomically(targetFile: File, props: Properties, comment: String) {
+        val tmpFile = File(configDir, "${targetFile.name}.${UUID.randomUUID()}.tmp")
+        try {
+            tmpFile.outputStream().use { props.store(it, comment) }
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: Throwable) {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        } catch (_: Throwable) {
+            runCatching { targetFile.outputStream().use { props.store(it, comment) } }
+        } finally {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+        }
+    }
 
     actual fun getDeviceName(): String {
         return runCatching {
@@ -160,8 +187,8 @@ actual object PlatformBridge {
         }
     }
 
-    actual fun loadRememberedDevice(): TcastDevice? {
-        return runCatching {
+    actual fun loadRememberedDevice(): TcastDevice? = synchronized(devicePropsLock) {
+        runCatching {
             if (!storeFile.exists()) return null
             val props = Properties()
             storeFile.inputStream().use { props.load(it) }
@@ -178,28 +205,27 @@ actual object PlatformBridge {
         }.getOrNull()
     }
 
-    actual fun saveRememberedDevice(device: TcastDevice) {
-        runCatching {
-            val props = Properties().apply {
-                setProperty("ip", device.ip)
-                setProperty("name", device.name)
-                setProperty("mac", device.mac)
-                setProperty("altMac", device.altMac)
-                setProperty("functionCode", device.functionCode)
-                setProperty("isManual", device.isManual.toString())
-            }
-            storeFile.outputStream().use { props.store(it, "TcastDeck remembered device") }
+    actual fun saveRememberedDevice(device: TcastDevice) = synchronized(devicePropsLock) {
+        val props = Properties().apply {
+            setProperty("ip", device.ip)
+            setProperty("name", device.name)
+            setProperty("mac", device.mac)
+            setProperty("altMac", device.altMac)
+            setProperty("functionCode", device.functionCode)
+            setProperty("isManual", device.isManual.toString())
         }
+        storePropertiesAtomically(storeFile, props, "TcastDeck remembered device")
     }
 
-    actual fun clearRememberedDevice() {
+    actual fun clearRememberedDevice() = synchronized(devicePropsLock) {
         runCatching {
             if (storeFile.exists()) storeFile.delete()
         }
+        Unit
     }
 
-    actual fun loadAppSettings(): AppSettings {
-        return runCatching {
+    actual fun loadAppSettings(): AppSettings = synchronized(settingsPropsLock) {
+        runCatching {
             if (!settingsFile.exists()) return AppSettings()
             val props = Properties()
             settingsFile.inputStream().use { props.load(it) }
@@ -217,19 +243,17 @@ actual object PlatformBridge {
         }.getOrElse { AppSettings() }
     }
 
-    actual fun saveAppSettings(settings: AppSettings) {
-        runCatching {
-            val props = Properties().apply {
-                setProperty("themeMode", settings.themeMode.name)
-                setProperty("autoScanOnLaunch", settings.autoScanOnLaunch.toString())
-                setProperty("autoReconnectRemembered", settings.autoReconnectRemembered.toString())
-                setProperty("hapticFeedbackEnabled", settings.hapticFeedbackEnabled.toString())
-                setProperty("autoCheckUpdatesOnLaunch", settings.autoCheckUpdatesOnLaunch.toString())
-                setProperty("ignoredUpdateVersion", settings.ignoredUpdateVersion)
-                setProperty("customDeviceName", settings.customDeviceName)
-            }
-            settingsFile.outputStream().use { props.store(it, "TcastDeck settings") }
+    actual fun saveAppSettings(settings: AppSettings) = synchronized(settingsPropsLock) {
+        val props = Properties().apply {
+            setProperty("themeMode", settings.themeMode.name)
+            setProperty("autoScanOnLaunch", settings.autoScanOnLaunch.toString())
+            setProperty("autoReconnectRemembered", settings.autoReconnectRemembered.toString())
+            setProperty("hapticFeedbackEnabled", settings.hapticFeedbackEnabled.toString())
+            setProperty("autoCheckUpdatesOnLaunch", settings.autoCheckUpdatesOnLaunch.toString())
+            setProperty("ignoredUpdateVersion", settings.ignoredUpdateVersion)
+            setProperty("customDeviceName", settings.customDeviceName)
         }
+        storePropertiesAtomically(settingsFile, props, "TcastDeck settings")
     }
 
     actual fun performHaptic(kind: HapticKind) {

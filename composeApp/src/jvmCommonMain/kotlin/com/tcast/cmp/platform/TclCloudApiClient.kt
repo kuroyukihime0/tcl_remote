@@ -489,20 +489,29 @@ object TclCloudApiClient {
     }
 
     suspend fun downloadBytes(url: String, followRedirects: Boolean = true): Result<ByteArray> = withContext(Dispatchers.IO) {
-        val conn = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 10_000
-            readTimeout = 15_000
-            instanceFollowRedirects = followRedirects
-            setRequestProperty("Cache-Control", "no-cache")
-        }
+        val connRef = java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>(null)
         val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
-                runCatching { conn.disconnect() }
+                runCatching { connRef.get()?.disconnect() }
             }
         }
         try {
             runSuspendCatching {
+                val uri = URI.create(url.trim())
+                if ((!uri.scheme.equals("http", ignoreCase = true) && !uri.scheme.equals("https", ignoreCase = true)) ||
+                    uri.host.isNullOrBlank()
+                ) {
+                    error("无效的图片下载地址")
+                }
+                val conn = (uri.toURL().openConnection() as? HttpURLConnection
+                    ?: error("不支持的下载连接协议")).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 15_000
+                    instanceFollowRedirects = followRedirects
+                    setRequestProperty("Cache-Control", "no-cache")
+                }
+                connRef.set(conn)
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     error("下载图片失败 (HTTP $code)")
@@ -529,7 +538,7 @@ object TclCloudApiClient {
             }
         } finally {
             cancelHandle.dispose()
-            conn.disconnect()
+            runCatching { connRef.getAndSet(null)?.disconnect() }
         }
     }
 

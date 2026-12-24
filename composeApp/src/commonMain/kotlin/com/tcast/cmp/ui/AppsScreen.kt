@@ -287,14 +287,20 @@ fun AppsScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             Spacer(Modifier.width(8.dp))
-                            StatusPill(apk.status.label, statusTint)
+                            val statusText = if (apk.status == ApkPushStatus.Downloading && apk.progress in 1..99) {
+                                "${apk.status.label} ${apk.progress}%"
+                            } else {
+                                apk.status.label
+                            }
+                            StatusPill(statusText, statusTint)
                         }
 
                         if (isBusyPushing) {
                             Spacer(Modifier.height(10.dp))
-                            if (apk.status == ApkPushStatus.Serving ||
-                                (apk.status == ApkPushStatus.Downloading && apk.progress <= 0)
-                            ) {
+                            val useIndeterminate = apk.status == ApkPushStatus.Serving ||
+                                (apk.status == ApkPushStatus.Downloading && apk.progress <= 0) ||
+                                (apk.status == ApkPushStatus.Installing && (apk.progress <= 0 || apk.progress >= 100))
+                            if (useIndeterminate) {
                                 LinearProgressIndicator(
                                     modifier = Modifier.fillMaxWidth(),
                                     color = statusTint

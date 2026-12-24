@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -370,7 +372,12 @@ private fun LoginFormCard(
         DsmgrSegmentedControl(
             options = listOf("短信验证码", "密码登录"),
             selectedIndex = loginMode,
-            onSelect = onLoginModeChange,
+            onSelect = { nextMode ->
+                if (nextMode != 0 && isSendingSmsCode) {
+                    onCancelSmsCaptcha()
+                }
+                onLoginModeChange(nextMode)
+            },
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -1059,6 +1066,7 @@ private fun AccountBannerCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BoundDeviceSelectorCard(
     cloudState: CloudRemoteUiState,
@@ -1140,10 +1148,10 @@ private fun BoundDeviceSelectorCard(
                     lineHeight = 17.sp,
                     color = ext.textSecondary
                 )
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (connectedLanDevice?.handshake?.hasCloudDeviceId == true) {
                         Button(
