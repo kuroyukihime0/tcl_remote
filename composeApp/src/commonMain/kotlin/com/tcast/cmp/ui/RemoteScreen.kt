@@ -133,7 +133,9 @@ fun RemoteScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     var showPowerConfirm by remember { mutableStateOf(false) }
     val isConnected = state.connectionState is ConnectionState.Connected
-    val isIrMode = !isConnected && state.hasIrEmitter
+    val connectingState = state.connectionState as? ConnectionState.Connecting
+    val isConnecting = connectingState != null
+    val isIrMode = !isConnected && !isConnecting && state.hasIrEmitter
     val remembered = state.rememberedDevice
     val hasTargetIp = remembered != null && remembered.ip.isNotBlank()
     val hasWolTarget = remembered != null && remembered.mac.isNotBlank()
@@ -177,7 +179,40 @@ fun RemoteScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         if (!isConnected) {
-            if (canWake) {
+            if (connectingState != null) {
+                SoftCard(
+                    radius = TcastRadii.md,
+                    onClick = onOpenDeviceCenter
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = ext.primaryBlue
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "正在连接「${connectingState.name}」...",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ext.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${connectingState.ip}:6553 握手进行中，请稍候",
+                                fontSize = 11.sp,
+                                color = ext.textSecondary
+                            )
+                        }
+                        StatusPill("连接中", ext.semanticAmber)
+                    }
+                }
+            } else if (canWake) {
                 SoftCard(radius = TcastRadii.md) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -298,7 +333,9 @@ fun RemoteScreen(
         }
 
         val handlePowerRequest: () -> Unit = {
-            if (isConnected) {
+            if (state.isWakingTv || isConnecting) {
+                // Ignore duplicate power taps while wake-up or initial handshake is in progress
+            } else if (isConnected) {
                 if (hapticEnabled) PlatformBridge.performHaptic(HapticKind.Click)
                 showPowerConfirm = true
             } else {

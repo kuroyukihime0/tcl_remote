@@ -41,6 +41,7 @@ import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -164,6 +165,7 @@ object JvmTcastCore {
 
                 while (running.get()) {
                     var socket: DatagramSocket? = null
+                    var boundLocalIp: String? = null
                     try {
                         // Prefer binding port 6537 with SO_REUSEADDR so passive TV BR_ENTRY / BR_EXIT broadcasts are received
                         socket = runCatching {
@@ -180,7 +182,9 @@ object JvmTcastCore {
                             val localIp = currentNetInfo.localIp
                             if (!localIp.isNullOrBlank()) {
                                 runCatching {
-                                    DatagramSocket(0, InetAddress.getByName(localIp))
+                                    DatagramSocket(0, InetAddress.getByName(localIp)).also {
+                                        boundLocalIp = localIp
+                                    }
                                 }.getOrElse { DatagramSocket() }
                             } else {
                                 DatagramSocket()
@@ -196,39 +200,66 @@ object JvmTcastCore {
 
                         var targetAddr = InetAddress.getByName(currentNetInfo.broadcastIp ?: "255.255.255.255")
                         var lastProbeMs = 0L
+                        var consecutiveSendFailures = 0
 
                         while (running.get()) {
                             val now = System.currentTimeMillis()
                             if (now - lastNetRefreshMs >= 15_000L) {
                                 val refreshed = runCatching { networkInfoProvider() }.getOrNull()
+                                lastNetRefreshMs = now
                                 if (refreshed != null) {
+                                    val ipChangedOnBoundSocket = boundLocalIp != null && refreshed.localIp != boundLocalIp
                                     currentNetInfo = refreshed
                                     runCatching {
                                         targetAddr = InetAddress.getByName(refreshed.broadcastIp ?: "255.255.255.255")
                                     }
+                                    if (ipChangedOnBoundSocket) {
+                                        throw IOException("UDP 绑定接口 IP 已变更 ($boundLocalIp -> ${refreshed.localIp})")
+                                    }
                                 }
-                                lastNetRefreshMs = now
                             }
                             if (now - lastProbeMs >= 2500L) {
                                 val probe = TcastFraming.buildDiscoveryProbe(now / 1000L, TcastFraming.IPMSG_BR_ENTRY)
                                 val pkt = DatagramPacket(probe, probe.size, targetAddr, TcastFraming.UDP_DISCOVERY_PORT)
                                 val sendRes = runCatching { socket.send(pkt) }
-                                if (sendRes.isFailure) {
-                                    // Refresh network info immediately and retry once with limited broadcast
+                                if (sendRes.isSuccess) {
+                                    consecutiveSendFailures = 0
+                                } else {
+                                    // Refresh network info immediately; retry with refreshed directed broadcast first, then 255.255.255.255
+                                    val prevTargetIp = targetAddr.hostAddress
                                     val refreshed = runCatching { networkInfoProvider() }.getOrNull()
                                     if (refreshed != null) {
+                                        val ipChangedOnBoundSocket = boundLocalIp != null && refreshed.localIp != boundLocalIp
                                         currentNetInfo = refreshed
                                         lastNetRefreshMs = now
                                         runCatching {
                                             targetAddr = InetAddress.getByName(refreshed.broadcastIp ?: "255.255.255.255")
                                         }
+                                        if (ipChangedOnBoundSocket) {
+                                            throw IOException("UDP 绑定接口 IP 已变更 ($boundLocalIp -> ${refreshed.localIp})")
+                                        }
                                     }
-                                    val fallbackAddr = InetAddress.getByName("255.255.255.255")
-                                    val fallbackPkt = DatagramPacket(probe, probe.size, fallbackAddr, TcastFraming.UDP_DISCOVERY_PORT)
-                                    val fallbackRes = runCatching { socket.send(fallbackPkt) }
-                                    if (fallbackRes.isFailure && now - lastErrorLogMs >= 15_000L) {
-                                        lastErrorLogMs = now
-                                        onLog("UDP 广播发送异常: ${sendRes.exceptionOrNull()?.message}")
+                                    var retrySucceeded = false
+                                    if (targetAddr.hostAddress != prevTargetIp) {
+                                        val newDirectedPkt = DatagramPacket(probe, probe.size, targetAddr, TcastFraming.UDP_DISCOVERY_PORT)
+                                        retrySucceeded = runCatching { socket.send(newDirectedPkt) }.isSuccess
+                                    }
+                                    if (!retrySucceeded && targetAddr.hostAddress != "255.255.255.255") {
+                                        val fallbackAddr = InetAddress.getByName("255.255.255.255")
+                                        val fallbackPkt = DatagramPacket(probe, probe.size, fallbackAddr, TcastFraming.UDP_DISCOVERY_PORT)
+                                        retrySucceeded = runCatching { socket.send(fallbackPkt) }.isSuccess
+                                    }
+                                    if (retrySucceeded) {
+                                        consecutiveSendFailures = 0
+                                    } else {
+                                        consecutiveSendFailures++
+                                        if (now - lastErrorLogMs >= 15_000L) {
+                                            lastErrorLogMs = now
+                                            onLog("UDP 广播发送异常: ${sendRes.exceptionOrNull()?.message}")
+                                        }
+                                        if (consecutiveSendFailures >= 3) {
+                                            throw IOException("UDP 广播连续失败 $consecutiveSendFailures 次，重建监听 Socket")
+                                        }
                                     }
                                 }
                                 lastProbeMs = now
