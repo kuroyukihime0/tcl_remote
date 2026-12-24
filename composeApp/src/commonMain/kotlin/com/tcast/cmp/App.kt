@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -132,7 +133,7 @@ fun App(
     onSystemBarThemeChanged: (useDarkBars: Boolean) -> Unit = {}
 ) {
     val systemDark = isSystemInDarkTheme()
-    var showDeviceCenter by remember { mutableStateOf(false) }
+    var showDeviceCenter by rememberSaveable { mutableStateOf(false) }
     var isRemoteTouchpadActive by remember { mutableStateOf(false) }
 
     val controller = remember { TcastController() }
@@ -222,7 +223,7 @@ fun App(
             val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
             // Keep Android status/navigation bar icon contrast synced with dark theme & full-screen dark terminal
-            val useDarkSystemBars = darkTheme || (!useRail && !showDeviceCenter && pagerState.currentPage == 3)
+            val useDarkSystemBars = darkTheme || (!showDeviceCenter && pagerState.currentPage == 3)
             LaunchedEffect(useDarkSystemBars) {
                 onSystemBarThemeChanged(useDarkSystemBars)
             }
@@ -291,8 +292,8 @@ fun App(
                                     statusTint = statusTint,
                                     onOpenDeviceCenter = openDeviceCenter,
                                     onRemoteTouchpadModeChanged = { isRemoteTouchpadActive = it },
-                                    bottomPadding = 12.dp,
-                                    terminalBottomPadding = 12.dp
+                                    bottomPadding = if (isImeVisible) 12.dp else navBarBottom + 12.dp,
+                                    terminalBottomPadding = if (isImeVisible) 12.dp else navBarBottom + 12.dp
                                 )
                             }
                         }
@@ -496,11 +497,14 @@ private fun UpdateAvailableDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 64.dp, max = 220.dp)
+                        .heightIn(min = 64.dp, max = 180.dp)
                         .clip(RoundedCornerShape(TcastRadii.sm))
                         .background(ext.subtleSurface)
                         .border(1.dp, ext.cardBorder, RoundedCornerShape(TcastRadii.sm))
@@ -586,12 +590,23 @@ private fun UpdateAvailableDialog(
                         )
                     }
                     is AppUpdateDownloadState.Failed -> {
-                        Text(
-                            text = activeDownload.message,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = ext.semanticRed
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = activeDownload.message,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = ext.semanticRed
+                            )
+                            TextButton(
+                                onClick = {
+                                    onOpenUrl(release.downloadUrl)
+                                    onDismiss()
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) {
+                                Text("改用浏览器下载", fontSize = 12.sp, color = ext.primaryBlue)
+                            }
+                        }
                     }
                     AppUpdateDownloadState.Idle -> Unit
                 }
@@ -673,7 +688,11 @@ private fun UpdateAvailableDialog(
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = if (canInAppInstall) "下载并安装" else "前往下载",
+                            text = when {
+                                !canInAppInstall -> "前往下载"
+                                activeDownload is AppUpdateDownloadState.Failed -> "重试下载"
+                                else -> "下载并安装"
+                            },
                             fontSize = 13.sp,
                             maxLines = 1,
                             softWrap = false

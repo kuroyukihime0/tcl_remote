@@ -369,7 +369,7 @@ fun DevicesScreen(
                                 if (canWakeRemembered) {
                                     OutlinedButton(
                                         onClick = { onWakeTv(remembered) },
-                                        enabled = !state.isWakingTv,
+                                        enabled = !state.isWakingTv && state.connectionState !is ConnectionState.Connecting,
                                         shape = CircleShape,
                                         border = BorderStroke(1.dp, ext.semanticAmber.copy(alpha = 0.55f)),
                                         colors = ButtonDefaults.outlinedButtonColors(
@@ -432,7 +432,7 @@ fun DevicesScreen(
                             if (canWakeRemembered) {
                                 OutlinedButton(
                                     onClick = { onWakeTv(remembered) },
-                                    enabled = !state.isWakingTv,
+                                    enabled = !state.isWakingTv && state.connectionState !is ConnectionState.Connecting,
                                     shape = CircleShape,
                                     border = BorderStroke(1.dp, ext.semanticAmber.copy(alpha = 0.55f)),
                                     colors = ButtonDefaults.outlinedButtonColors(

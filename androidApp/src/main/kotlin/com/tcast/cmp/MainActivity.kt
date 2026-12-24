@@ -53,11 +53,12 @@ class MainActivity : ComponentActivity() {
     private var registeredCaptchaLauncher: ((String, (Result<String>) -> Unit) -> (() -> Unit))? = null
     private var activeCaptchaFinish: ((Result<String>) -> Unit)? = null
     private var ignoreConfigChangeClose: Boolean = false
+    private val clearIgnoreConfigChangeRunnable = Runnable { ignoreConfigChangeClose = false }
     private var isAppInForeground by mutableStateOf(true)
     private var networkReconnectTick by mutableLongStateOf(0L)
     private var networkLostTick by mutableLongStateOf(0L)
+    @Volatile
     private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    private val activeLanNetworks = ConcurrentHashMap<Long, String>()
 
     companion object {
         private const val MAX_APK_SIZE_BYTES = 512L * 1024L * 1024L
@@ -82,7 +83,13 @@ class MainActivity : ComponentActivity() {
             asyncCb?.invoke(UpdateInstallResult.Failed("未授予「安装未知应用」权限，已取消安装"))
             return@registerForActivityResult
         }
-        val result = launchSystemApkInstaller(File(apkPath))
+        val file = File(apkPath)
+        val validationError = validateUpdateApk(file)
+        if (validationError != null) {
+            asyncCb?.invoke(UpdateInstallResult.Failed(validationError))
+            return@registerForActivityResult
+        }
+        val result = launchSystemApkInstaller(file)
         asyncCb?.invoke(result)
     }
 
@@ -195,7 +202,10 @@ class MainActivity : ComponentActivity() {
                         .captchaId(captchaId)
                         .protocol("https")
                         .listener(object : CaptchaListener {
-                            override fun onCaptchaShow() = Unit
+                            override fun onCaptchaShow() {
+                                ignoreConfigChangeClose = false
+                                window.decorView.removeCallbacks(clearIgnoreConfigChangeRunnable)
+                            }
 
                             override fun onValidate(
                                 result: String?,
@@ -315,61 +325,60 @@ class MainActivity : ComponentActivity() {
     private fun registerLanNetworkCallback() {
         if (registeredNetworkCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        activeLanNetworks.clear()
+        val localActiveNetworks = ConcurrentHashMap<Long, String>()
         runCatching {
             val allNets = (listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()).distinct()
             for (net in allNets) {
                 val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) continue
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
                 ) {
                     val ip = extractSiteLocalIpv4(cm.getLinkProperties(net))
-                    activeLanNetworks[net.networkHandle] = ip
+                    localActiveNetworks[net.networkHandle] = ip
                 }
             }
         }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (registeredNetworkCallback !== this) return
                 val handle = network.networkHandle
-                val ip = runCatching { extractSiteLocalIpv4(cm.getLinkProperties(network)) }.getOrDefault("")
-                val existed = activeLanNetworks.putIfAbsent(handle, ip) != null
-                if (existed) {
-                    if (ip.isNotEmpty()) {
-                        val prevIp = activeLanNetworks.put(handle, ip).orEmpty()
-                        if (prevIp == ip) return
-                    } else {
-                        return
-                    }
-                }
+                val existed = localActiveNetworks.putIfAbsent(handle, "") != null
+                if (existed) return
                 runOnUiThread {
-                    if (isAppInForeground && !isFinishing && !isDestroyed) {
+                    if (registeredNetworkCallback === this && isAppInForeground && !isFinishing && !isDestroyed) {
                         networkReconnectTick++
                     }
                 }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (registeredNetworkCallback !== this) return
                 val handle = network.networkHandle
                 val newIp = extractSiteLocalIpv4(linkProperties)
                 if (newIp.isEmpty()) return
-                val prevIp = activeLanNetworks.put(handle, newIp).orEmpty()
+                val prevIp = localActiveNetworks.put(handle, newIp).orEmpty()
                 if (prevIp == newIp) return
                 runOnUiThread {
-                    if (isAppInForeground && !isFinishing && !isDestroyed) {
+                    if (registeredNetworkCallback === this && isAppInForeground && !isFinishing && !isDestroyed) {
                         networkReconnectTick++
                     }
                 }
             }
 
             override fun onLost(network: Network) {
-                activeLanNetworks.remove(network.networkHandle)
-                if (activeLanNetworks.isEmpty()) {
+                if (registeredNetworkCallback !== this) return
+                localActiveNetworks.remove(network.networkHandle)
+                if (localActiveNetworks.isEmpty()) {
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed) {
+                        if (registeredNetworkCallback === this && isAppInForeground && !isFinishing && !isDestroyed) {
                             networkLostTick++
                         }
                     }
@@ -377,15 +386,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         runCatching {
-            cm.registerNetworkCallback(request, cb)
             registeredNetworkCallback = cb
+            cm.registerNetworkCallback(request, cb)
+        }.onFailure {
+            if (registeredNetworkCallback === cb) {
+                registeredNetworkCallback = null
+            }
         }
     }
 
     private fun unregisterLanNetworkCallback() {
         val cb = registeredNetworkCallback ?: return
         registeredNetworkCallback = null
-        activeLanNetworks.clear()
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         runCatching { cm.unregisterNetworkCallback(cb) }
     }
@@ -395,13 +407,15 @@ class MainActivity : ComponentActivity() {
         if (activeCaptchaFinish != null) {
             // YiDun changeDialogLayout() dismisses & recreates dialog, firing a spurious USER_CLOSE
             ignoreConfigChangeClose = true
+            window.decorView.removeCallbacks(clearIgnoreConfigChangeRunnable)
             runCatching { Captcha.getInstance().changeDialogLayout() }
-            window.decorView.postDelayed({ ignoreConfigChangeClose = false }, 1500L)
+            window.decorView.postDelayed(clearIgnoreConfigChangeRunnable, 1500L)
         }
     }
 
     override fun onDestroy() {
         unregisterLanNetworkCallback()
+        window.decorView.removeCallbacks(clearIgnoreConfigChangeRunnable)
         ignoreConfigChangeClose = false
         pendingApkCallback?.invoke(null)
         pendingApkCallback = null
@@ -503,9 +517,10 @@ class MainActivity : ComponentActivity() {
 
         val installedCerts = readInstalledSigningDigests()
         val archiveCerts = readArchiveSigningDigests(fileCanonical.absolutePath)
-        if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() &&
-            installedCerts.none { it in archiveCerts }
-        ) {
+        if (archiveCerts.isEmpty()) {
+            return "无法读取更新安装包签名信息，文件可能损坏或未签名，已拒绝安装"
+        }
+        if (installedCerts.isNotEmpty() && installedCerts.none { it in archiveCerts }) {
             return "安装包签名与当前已安装版本不一致（例如本地 Debug 测试版无法直接覆盖安装正式 Release 版），请先卸载当前测试版后再安装正式版"
         }
         return null
@@ -519,7 +534,15 @@ class MainActivity : ComponentActivity() {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            startActivity(intent)
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                startActivity(intent)
+            } else {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        runCatching { startActivity(intent) }
+                    }
+                }
+            }
             UpdateInstallResult.Launched
         }.getOrElse { err ->
             UpdateInstallResult.Failed("调起系统安装器失败：${err.message ?: err::class.simpleName}")

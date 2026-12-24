@@ -152,11 +152,10 @@ object CloudQrParser {
 
         if (!trimmed.contains("?") && !trimmed.contains("=")) {
             val rawId = trimmed.substringBefore("#").trim()
-            return if (rawId.isBlank()) {
-                Result.failure(IllegalArgumentException("请输入有效的电视 deviceId 或远程绑定二维码链接"))
-            } else {
-                Result.success(rawId)
+            if (rawId.isBlank() || rawId.contains("://") || rawId.any { it.isWhitespace() }) {
+                return Result.failure(IllegalArgumentException("请输入有效的电视 deviceId 或远程绑定二维码链接"))
             }
+            return Result.success(rawId)
         }
 
         val withoutFragment = trimmed.substringBefore("#")
