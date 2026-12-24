@@ -13,7 +13,7 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
-val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.8.3"
+val defaultAppVersion = (findProperty("app.version") as String?) ?: "1.8.4"
 val appVersionName = (findProperty("appVersion") as String?)?.removePrefix("v")?.ifBlank { null } ?: defaultAppVersion
 val derivedVersionCode = run {
     val parts = appVersionName.substringBefore('-').split('.')
