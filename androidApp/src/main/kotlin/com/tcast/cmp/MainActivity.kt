@@ -1,9 +1,14 @@
 package com.tcast.cmp
 
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +20,10 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import com.netease.nis.captcha.Captcha
 import com.netease.nis.captcha.CaptchaConfiguration
@@ -41,6 +50,11 @@ class MainActivity : ComponentActivity() {
     private var registeredCaptchaLauncher: ((String, (Result<String>) -> Unit) -> (() -> Unit))? = null
     private var activeCaptchaFinish: ((Result<String>) -> Unit)? = null
     private var ignoreConfigChangeClose: Boolean = false
+    private var isAppInForeground by mutableStateOf(true)
+    private var networkReconnectTick by mutableLongStateOf(0L)
+    private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastLanNetworkHandle: Long = 0L
 
     companion object {
         private const val MAX_APK_SIZE_BYTES = 512L * 1024L * 1024L
@@ -255,6 +269,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             App(
+                isAppInForeground = isAppInForeground,
+                networkReconnectTick = networkReconnectTick,
                 onRegisterBackInterceptor = { interceptor ->
                     backInterceptor = interceptor
                     backCallback.isEnabled = interceptor != null
@@ -271,6 +287,65 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        isAppInForeground = true
+        registerLanNetworkCallback()
+    }
+
+    override fun onStop() {
+        unregisterLanNetworkCallback()
+        isAppInForeground = false
+        super.onStop()
+    }
+
+    private fun registerLanNetworkCallback() {
+        if (registeredNetworkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val activeLanHandle = runCatching {
+            cm.activeNetwork?.takeIf { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+            }?.networkHandle
+        }.getOrNull() ?: 0L
+        lastLanNetworkHandle = activeLanHandle
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val handle = network.networkHandle
+                val prev = lastLanNetworkHandle
+                lastLanNetworkHandle = handle
+                if (prev == handle) return
+                runOnUiThread {
+                    if (isAppInForeground && !isFinishing && !isDestroyed) {
+                        networkReconnectTick++
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (lastLanNetworkHandle == network.networkHandle) {
+                    lastLanNetworkHandle = 0L
+                }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(request, cb)
+            registeredNetworkCallback = cb
+        }
+    }
+
+    private fun unregisterLanNetworkCallback() {
+        val cb = registeredNetworkCallback ?: return
+        registeredNetworkCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (activeCaptchaFinish != null) {
@@ -282,6 +357,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unregisterLanNetworkCallback()
         ignoreConfigChangeClose = false
         pendingApkCallback?.invoke(null)
         pendingApkCallback = null

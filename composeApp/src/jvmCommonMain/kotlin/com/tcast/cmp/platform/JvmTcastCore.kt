@@ -149,85 +149,139 @@ object JvmTcastCore {
         onDeviceFound: (TcastDevice) -> Unit,
         onDeviceOffline: (String) -> Unit,
         onLog: (String) -> Unit,
-        onStopCallback: (() -> Unit)? = null
+        onStopCallback: (() -> Unit)? = null,
+        networkInfoProvider: () -> NetworkInfo = { getLanNetworkInfo() }
     ): DiscoverySession {
         val running = AtomicBoolean(true)
         val socketRef = AtomicReference<DatagramSocket?>(null)
 
         val worker = thread(name = "TcastUdpDiscovery", isDaemon = true) {
             try {
-                // Prefer binding port 6537 with SO_REUSEADDR so passive TV BR_ENTRY / BR_EXIT broadcasts are received
-                val socket = runCatching {
-                    val s = DatagramSocket(null)
-                    try {
-                        s.reuseAddress = true
-                        s.bind(InetSocketAddress(TcastFraming.UDP_DISCOVERY_PORT))
-                        s
-                    } catch (e: Throwable) {
-                        runCatching { s.close() }
-                        throw e
-                    }
-                }.getOrElse {
-                    if (!networkInfo.localIp.isNullOrBlank()) {
-                        runCatching {
-                            DatagramSocket(0, InetAddress.getByName(networkInfo.localIp))
-                        }.getOrElse { DatagramSocket() }
-                    } else {
-                        DatagramSocket()
-                    }
-                }
-                socketRef.set(socket)
-                if (!running.get()) {
-                    runCatching { socket.close() }
-                    return@thread
-                }
-                socket.broadcast = true
-                socket.soTimeout = 1000
-
-                val targetAddr = InetAddress.getByName(networkInfo.broadcastIp ?: "255.255.255.255")
-                var lastProbeMs = 0L
                 val buf = ByteArray(2048)
+                var currentNetInfo = networkInfo
+                var lastNetRefreshMs = System.currentTimeMillis()
+                var lastErrorLogMs = 0L
 
                 while (running.get()) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastProbeMs >= 2500L) {
-                        val probe = TcastFraming.buildDiscoveryProbe(now / 1000L, TcastFraming.IPMSG_BR_ENTRY)
-                        val pkt = DatagramPacket(probe, probe.size, targetAddr, TcastFraming.UDP_DISCOVERY_PORT)
-                        runCatching { socket.send(pkt) }.onFailure {
-                            onLog("UDP 广播发送异常: ${it.message}")
-                        }
-                        lastProbeMs = now
-                    }
+                    var socket: DatagramSocket? = null
                     try {
-                        val recv = DatagramPacket(buf, buf.size)
-                        socket.receive(recv)
-                        if (!running.get()) break
-                        val text = String(recv.data, recv.offset, recv.length, Charsets.UTF_8)
-                        val sourceIp = recv.address.hostAddress.orEmpty()
-                        when (val parsed = TcastFraming.parseDiscoveryPacket(text, sourceIp, System.currentTimeMillis())) {
-                            is DiscoveryPacket.Online -> {
-                                if (!running.get()) break
-                                if (parsed.needsAnsEntryReply) {
-                                    // Mirror libtcast.so Broadcast::discoveryDevices: reply unicast IPMSG_ANSENTRY (3)
-                                    val ans = TcastFraming.buildDiscoveryProbe(
-                                        System.currentTimeMillis() / 1000L,
-                                        TcastFraming.IPMSG_ANSENTRY
-                                    )
-                                    val replyPkt = DatagramPacket(ans, ans.size, recv.address, recv.port)
-                                    runCatching { socket.send(replyPkt) }
-                                }
-                                onDeviceFound(parsed.device)
+                        // Prefer binding port 6537 with SO_REUSEADDR so passive TV BR_ENTRY / BR_EXIT broadcasts are received
+                        socket = runCatching {
+                            val s = DatagramSocket(null)
+                            try {
+                                s.reuseAddress = true
+                                s.bind(InetSocketAddress(TcastFraming.UDP_DISCOVERY_PORT))
+                                s
+                            } catch (e: Throwable) {
+                                runCatching { s.close() }
+                                throw e
                             }
-                            is DiscoveryPacket.Offline -> if (running.get()) onDeviceOffline(parsed.ip)
-                            null -> Unit
+                        }.getOrElse {
+                            val localIp = currentNetInfo.localIp
+                            if (!localIp.isNullOrBlank()) {
+                                runCatching {
+                                    DatagramSocket(0, InetAddress.getByName(localIp))
+                                }.getOrElse { DatagramSocket() }
+                            } else {
+                                DatagramSocket()
+                            }
                         }
-                    } catch (_: SocketTimeoutException) {
-                        // continue polling until stopped
+                        socketRef.set(socket)
+                        if (!running.get()) {
+                            runCatching { socket.close() }
+                            break
+                        }
+                        socket.broadcast = true
+                        socket.soTimeout = 1000
+
+                        var targetAddr = InetAddress.getByName(currentNetInfo.broadcastIp ?: "255.255.255.255")
+                        var lastProbeMs = 0L
+
+                        while (running.get()) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastNetRefreshMs >= 15_000L) {
+                                val refreshed = runCatching { networkInfoProvider() }.getOrNull()
+                                if (refreshed != null) {
+                                    currentNetInfo = refreshed
+                                    runCatching {
+                                        targetAddr = InetAddress.getByName(refreshed.broadcastIp ?: "255.255.255.255")
+                                    }
+                                }
+                                lastNetRefreshMs = now
+                            }
+                            if (now - lastProbeMs >= 2500L) {
+                                val probe = TcastFraming.buildDiscoveryProbe(now / 1000L, TcastFraming.IPMSG_BR_ENTRY)
+                                val pkt = DatagramPacket(probe, probe.size, targetAddr, TcastFraming.UDP_DISCOVERY_PORT)
+                                val sendRes = runCatching { socket.send(pkt) }
+                                if (sendRes.isFailure) {
+                                    // Refresh network info immediately and retry once with limited broadcast
+                                    val refreshed = runCatching { networkInfoProvider() }.getOrNull()
+                                    if (refreshed != null) {
+                                        currentNetInfo = refreshed
+                                        lastNetRefreshMs = now
+                                        runCatching {
+                                            targetAddr = InetAddress.getByName(refreshed.broadcastIp ?: "255.255.255.255")
+                                        }
+                                    }
+                                    val fallbackAddr = InetAddress.getByName("255.255.255.255")
+                                    val fallbackPkt = DatagramPacket(probe, probe.size, fallbackAddr, TcastFraming.UDP_DISCOVERY_PORT)
+                                    val fallbackRes = runCatching { socket.send(fallbackPkt) }
+                                    if (fallbackRes.isFailure && now - lastErrorLogMs >= 15_000L) {
+                                        lastErrorLogMs = now
+                                        onLog("UDP 广播发送异常: ${sendRes.exceptionOrNull()?.message}")
+                                    }
+                                }
+                                lastProbeMs = now
+                            }
+                            try {
+                                val recv = DatagramPacket(buf, buf.size)
+                                socket.receive(recv)
+                                if (!running.get()) break
+                                val text = String(recv.data, recv.offset, recv.length, Charsets.UTF_8)
+                                val sourceIp = recv.address.hostAddress.orEmpty()
+                                when (val parsed = TcastFraming.parseDiscoveryPacket(text, sourceIp, System.currentTimeMillis())) {
+                                    is DiscoveryPacket.Online -> {
+                                        if (!running.get()) break
+                                        if (parsed.needsAnsEntryReply) {
+                                            // Mirror libtcast.so Broadcast::discoveryDevices: reply unicast IPMSG_ANSENTRY (3)
+                                            val ans = TcastFraming.buildDiscoveryProbe(
+                                                System.currentTimeMillis() / 1000L,
+                                                TcastFraming.IPMSG_ANSENTRY
+                                            )
+                                            val replyPkt = DatagramPacket(ans, ans.size, recv.address, recv.port)
+                                            runCatching { socket.send(replyPkt) }
+                                        }
+                                        onDeviceFound(parsed.device)
+                                    }
+                                    is DiscoveryPacket.Offline -> if (running.get()) onDeviceOffline(parsed.ip)
+                                    null -> Unit
+                                }
+                            } catch (_: SocketTimeoutException) {
+                                // continue polling until stopped
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (!running.get()) break
+                        val now = System.currentTimeMillis()
+                        if (now - lastErrorLogMs >= 15_000L) {
+                            lastErrorLogMs = now
+                            onLog("UDP 扫描监听波动，2 秒后自动重建: ${e.message ?: e::class.simpleName}")
+                        }
+                        runCatching { socket?.close() }
+                        socketRef.compareAndSet(socket, null)
+                        try {
+                            Thread.sleep(2_000L)
+                        } catch (_: InterruptedException) {
+                            if (!running.get()) break
+                        }
+                        runCatching { networkInfoProvider() }.getOrNull()?.let {
+                            currentNetInfo = it
+                            lastNetRefreshMs = System.currentTimeMillis()
+                        }
+                    } finally {
+                        runCatching { socket?.close() }
+                        socketRef.compareAndSet(socket, null)
                     }
-                }
-            } catch (e: Exception) {
-                if (running.get()) {
-                    onLog("UDP 扫描线程退出: ${e.message}")
                 }
             } finally {
                 runCatching { socketRef.getAndSet(null)?.close() }

@@ -184,7 +184,8 @@ actual object PlatformBridge {
                 onStopCallback = {
                     releaseLock()
                     onStopped?.invoke()
-                }
+                },
+                networkInfoProvider = { getLanNetworkInfo() }
             )
         } catch (t: Throwable) {
             releaseLock()

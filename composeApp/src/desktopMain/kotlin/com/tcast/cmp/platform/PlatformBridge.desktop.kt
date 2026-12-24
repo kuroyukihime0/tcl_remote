@@ -112,7 +112,8 @@ actual object PlatformBridge {
         onDeviceFound = onDeviceFound,
         onDeviceOffline = onDeviceOffline,
         onLog = onLog,
-        onStopCallback = onStopped
+        onStopCallback = onStopped,
+        networkInfoProvider = { getLanNetworkInfo() }
     )
 
     actual suspend fun connectTcp(
