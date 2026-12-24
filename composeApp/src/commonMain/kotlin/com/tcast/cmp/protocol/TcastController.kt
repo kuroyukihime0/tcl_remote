@@ -87,6 +87,8 @@ class TcastController {
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var wakeTvJob: Job? = null
+    private var autoReconnectJob: Job? = null
+    private var foregroundProbeJob: Job? = null
     private val irMutex = Mutex()
     private val apkPushJobsMutex = Mutex()
     private val apkPushTimeoutJobs = mutableMapOf<String, Job>()
@@ -125,15 +127,24 @@ class TcastController {
     @Volatile
     private var lastFailedRefreshAtMs: Long = 0L
 
-    // Auto-reconnect guard state
+    // Auto-reconnect & foreground lifecycle state
     @Volatile
     private var userDisconnectedThisSession: Boolean = false
-    @Volatile
-    private var isAutoConnectInFlight: Boolean = false
+    private val isAutoConnectInFlight = MutableStateFlow(false)
     @Volatile
     private var autoReconnectFailures: Int = 0
     @Volatile
     private var lastAutoReconnectAttemptMs: Long = 0L
+    @Volatile
+    private var lastAutoFailLogMs: Long = 0L
+    @Volatile
+    private var isAppInForeground: Boolean = true
+    @Volatile
+    private var backgroundedAtMs: Long = 0L
+    @Volatile
+    private var wasScanningBeforeBackground: Boolean = false
+    @Volatile
+    private var lastKnownLocalIp: String? = null
 
     init {
         startLogDrainLoop()
@@ -172,6 +183,9 @@ class TcastController {
             startDiscovery(autoStarted = true)
         } else {
             appendLog(LogDirection.SYS, "启动自动后台扫描已关闭", "可在设备中心手动扫描或于设置中开启")
+        }
+        if (loadedSettings.autoReconnectRemembered && remembered != null && isValidIpv4(remembered.ip)) {
+            scheduleAutoReconnectLoop(initialDelayMs = 250L, resetBackoff = true)
         }
         if (loadedSettings.autoCheckUpdatesOnLaunch) {
             scope.launch {
@@ -233,6 +247,12 @@ class TcastController {
                     val msg = err.message ?: "发送失败"
                     appendLog(LogDirection.ERR, "${cmd.label} 异常", msg)
                     emitToast("发送失败：$msg")
+                    // If the socket broke mid-command, transition cleanly to Disconnected and schedule auto-reconnect
+                    if (session === tcpSession && cmd.generation == connectionGen.value) {
+                        scope.launch {
+                            handleDeadSession(session, cmd.generation, reason = msg, silentToast = true)
+                        }
+                    }
                 }
                 delay(COMMAND_THROTTLE_MS)
             }
@@ -252,6 +272,9 @@ class TcastController {
 
     fun refreshNetworkInfo() {
         val info = PlatformBridge.getLanNetworkInfo()
+        if (!info.localIp.isNullOrBlank()) {
+            lastKnownLocalIp = info.localIp
+        }
         _uiState.update { it.copy(networkInfo = info) }
     }
 
@@ -304,7 +327,7 @@ class TcastController {
                         "ip=${device.ip} mac=${device.mac.ifBlank { "-" }} func=${device.functionCode.ifBlank { "-" }}"
                     )
                 }
-                maybeAutoConnect(device)
+                maybeAutoConnect(device, bypassCooldown = isNew)
             },
             onDeviceOffline = { offlineIp ->
                 if (offlineIp.isBlank() || discoveryGen.value != myGen) return@startUdpDiscovery
@@ -365,6 +388,8 @@ class TcastController {
 
     fun forgetRememberedDevice() {
         PlatformBridge.clearRememberedDevice()
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
         autoReconnectFailures = 0
         lastAutoReconnectAttemptMs = 0L
         _uiState.update { it.copy(rememberedDevice = null) }
@@ -372,36 +397,275 @@ class TcastController {
         appendLog(LogDirection.SYS, "已清除记忆设备")
     }
 
+    private fun normalizeMac(mac: String): String =
+        mac.trim().replace(":", "").replace("-", "").lowercase()
+
     private fun matchesRemembered(discovered: TcastDevice, remembered: TcastDevice): Boolean {
-        if (discovered.mac.isNotBlank() && remembered.mac.isNotBlank()) {
-            return discovered.mac.equals(remembered.mac, ignoreCase = true)
+        val dMac = normalizeMac(discovered.mac)
+        val rMac = normalizeMac(remembered.mac)
+        if (dMac.isNotEmpty() && rMac.isNotEmpty() && dMac == rMac) {
+            return true
         }
-        if (discovered.ip == remembered.ip) return true
-        return discovered.name.isNotBlank() && discovered.name == remembered.name
+        // Allow same-IP fallback so dual-NIC TVs (e.g. 159>> activeMac vs UDP broadcast MAC) still match
+        if (discovered.ip.isNotBlank() && discovered.ip == remembered.ip) {
+            return true
+        }
+        if (dMac.isEmpty() || rMac.isEmpty()) {
+            return discovered.name.isNotBlank() && discovered.name == remembered.name
+        }
+        return false
     }
 
-    private fun maybeAutoConnect(discovered: TcastDevice) {
+    private fun autoReconnectDelayMs(failures: Int): Long = when {
+        failures <= 0 -> 2_000L
+        failures == 1 -> 3_000L
+        failures == 2 -> 6_000L
+        failures == 3 -> 10_000L
+        else -> 15_000L
+    }
+
+    private fun maybeAutoConnect(discovered: TcastDevice, bypassCooldown: Boolean = false) {
+        if (!isAppInForeground) return
         if (!_uiState.value.settings.autoReconnectRemembered) return
         val remembered = _uiState.value.rememberedDevice ?: return
         if (!matchesRemembered(discovered, remembered)) return
         if (userDisconnectedThisSession) return
-        if (isAutoConnectInFlight) return
+        if (_uiState.value.isWakingTv) return
+
+        // If DHCP changed TV IP while MAC matched, update in-memory remembered IP immediately
+        if (discovered.ip.isNotBlank() && discovered.ip != remembered.ip) {
+            val updatedRemembered = remembered.copy(
+                ip = discovered.ip,
+                name = discovered.name.ifBlank { remembered.name }
+            )
+            _uiState.update { it.copy(rememberedDevice = updatedRemembered) }
+        }
 
         val currentState = _uiState.value.connectionState
         if (currentState is ConnectionState.Connected || currentState is ConnectionState.Connecting) return
 
         val now = PlatformBridge.currentTimeMillis()
-        if (autoReconnectFailures >= MAX_AUTO_RECONNECT_ATTEMPTS) return
-        if (now - lastAutoReconnectAttemptMs < AUTO_RECONNECT_COOLDOWN_MS) return
+        if (bypassCooldown) {
+            autoReconnectFailures = 0
+        }
+        val minCooldown = if (bypassCooldown) 1_000L else autoReconnectDelayMs(autoReconnectFailures)
+        if (!bypassCooldown && lastAutoReconnectAttemptMs > 0L && now - lastAutoReconnectAttemptMs < minCooldown) {
+            return
+        }
+        if (!isAutoConnectInFlight.compareAndSet(false, true)) return
 
-        isAutoConnectInFlight = true
         lastAutoReconnectAttemptMs = now
+        autoReconnectJob?.cancel()
         appendLog(
             LogDirection.SYS,
             "匹配到记忆设备，正在自动回连：${discovered.name}",
-            "ip=${discovered.ip} mac=${discovered.mac}"
+            "ip=${discovered.ip} mac=${discovered.mac.ifBlank { "-" }}"
         )
-        connect(discovered, isAuto = true)
+        val job = startConnectInternal(
+            device = discovered,
+            isAuto = true,
+            silentConnecting = !bypassCooldown && autoReconnectFailures > 0
+        )
+        job.invokeOnCompletion { cause ->
+            isAutoConnectInFlight.value = false
+            if (cause !is CancellationException &&
+                isAppInForeground &&
+                !userDisconnectedThisSession &&
+                _uiState.value.connectionState !is ConnectionState.Connected &&
+                _uiState.value.settings.autoReconnectRemembered &&
+                _uiState.value.rememberedDevice != null
+            ) {
+                scheduleAutoReconnectLoop(initialDelayMs = autoReconnectDelayMs(autoReconnectFailures))
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnectLoop(initialDelayMs: Long = 0L, resetBackoff: Boolean = false) {
+        if (resetBackoff) {
+            autoReconnectFailures = 0
+            lastAutoReconnectAttemptMs = 0L
+        }
+        if (!isAppInForeground || userDisconnectedThisSession) return
+        val state = _uiState.value
+        if (!state.settings.autoReconnectRemembered) return
+        val remembered = state.rememberedDevice ?: return
+        if (!isValidIpv4(remembered.ip)) return
+        if (state.connectionState is ConnectionState.Connected) return
+
+        autoReconnectJob?.cancel()
+        autoReconnectJob = scope.launch {
+            if (initialDelayMs > 0L) {
+                delay(initialDelayMs)
+            }
+            while (isActive && isAppInForeground && !userDisconnectedThisSession) {
+                val snapshot = _uiState.value
+                if (!snapshot.settings.autoReconnectRemembered) break
+                val target = snapshot.rememberedDevice ?: break
+                if (!isValidIpv4(target.ip)) break
+                if (snapshot.connectionState is ConnectionState.Connected) break
+
+                if (!snapshot.isWakingTv &&
+                    snapshot.connectionState !is ConnectionState.Connecting &&
+                    isAutoConnectInFlight.compareAndSet(false, true)
+                ) {
+                    val now = PlatformBridge.currentTimeMillis()
+                    val minInterval = autoReconnectDelayMs(autoReconnectFailures)
+                    val elapsed = now - lastAutoReconnectAttemptMs
+                    if (lastAutoReconnectAttemptMs == 0L || elapsed >= minInterval) {
+                        val preferred = snapshot.devices.firstOrNull { matchesRemembered(it, target) } ?: target
+                        lastAutoReconnectAttemptMs = now
+                        val job = startConnectInternal(
+                            device = preferred,
+                            isAuto = true,
+                            silentConnecting = autoReconnectFailures > 0
+                        )
+                        try {
+                            job.join()
+                        } finally {
+                            isAutoConnectInFlight.value = false
+                        }
+                        if (_uiState.value.connectionState is ConnectionState.Connected) break
+                    } else {
+                        isAutoConnectInFlight.value = false
+                    }
+                }
+                delay(autoReconnectDelayMs(autoReconnectFailures))
+            }
+        }
+    }
+
+    private fun onUnexpectedDisconnect() {
+        if (!isAppInForeground || userDisconnectedThisSession) return
+        val state = _uiState.value
+        if (state.settings.autoScanOnLaunch && !state.isScanning) {
+            startDiscovery(autoStarted = true)
+        }
+        if (state.settings.autoReconnectRemembered && state.rememberedDevice != null) {
+            scheduleAutoReconnectLoop(initialDelayMs = 1_500L, resetBackoff = true)
+        }
+    }
+
+    fun onAppBackground() {
+        if (!isAppInForeground) return
+        isAppInForeground = false
+        backgroundedAtMs = PlatformBridge.currentTimeMillis()
+        wasScanningBeforeBackground = _uiState.value.isScanning
+        foregroundProbeJob?.cancel()
+        foregroundProbeJob = null
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        if (wasScanningBeforeBackground) {
+            stopDiscovery(silent = true)
+        }
+        appendLog(LogDirection.SYS, "应用切入后台，已暂停扫描与自动重连轮询")
+    }
+
+    fun onAppForeground() {
+        if (isAppInForeground) return
+        isAppInForeground = true
+        val awayMs = if (backgroundedAtMs > 0L) {
+            (PlatformBridge.currentTimeMillis() - backgroundedAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val prevIp = lastKnownLocalIp
+        refreshNetworkInfo()
+        val currIp = _uiState.value.networkInfo.localIp
+        autoReconnectFailures = 0
+        lastAutoReconnectAttemptMs = 0L
+
+        val state = _uiState.value
+        if ((wasScanningBeforeBackground || state.settings.autoScanOnLaunch) && !state.isScanning) {
+            startDiscovery(autoStarted = true)
+        }
+
+        val connected = _uiState.value.connectionState as? ConnectionState.Connected
+        if (connected != null) {
+            val activeSession = tcpSession
+            val activeGen = connectionGen.value
+            val ipChanged = prevIp != null && currIp != null && prevIp != currIp
+            if (ipChanged || activeSession == null) {
+                appendLog(
+                    LogDirection.SYS,
+                    "回到前台检测到局域网变更，正在重新连接电视",
+                    "localIp: ${prevIp ?: "-"} -> ${currIp ?: "-"}"
+                )
+                foregroundProbeJob?.cancel()
+                foregroundProbeJob = scope.launch {
+                    connectMutex.withLock {
+                        if (activeGen == connectionGen.value) {
+                            disconnectInternal(silent = true, byUser = false)
+                        }
+                    }
+                    if (!userDisconnectedThisSession && isAppInForeground) {
+                        scheduleAutoReconnectLoop(initialDelayMs = 150L, resetBackoff = true)
+                    }
+                }
+            } else if (awayMs >= 2_000L) {
+                // Send an immediate heartbeat probe so OS-killed/half-open sockets fail fast and trigger auto-reconnect
+                foregroundProbeJob?.cancel()
+                foregroundProbeJob = scope.launch {
+                    val useEncrypt = negotiatedCryptoMode == CryptoMode.LegacyAes
+                    val probeRes = activeSession.sendCommand(TcastFraming.HEARTBEAT_COMMAND, encrypt = useEncrypt)
+                    if (probeRes.isFailure) {
+                        val errMsg = probeRes.exceptionOrNull()?.message ?: "后台连接已失效"
+                        appendLog(LogDirection.ERR, "回到前台探活失败，立即触发自动重连", errMsg)
+                        handleDeadSession(activeSession, activeGen, reason = errMsg, silentToast = true)
+                    } else {
+                        appendLog(LogDirection.TX, "回到前台探活心跳", TcastFraming.HEARTBEAT_COMMAND)
+                    }
+                }
+            }
+        } else if (!userDisconnectedThisSession &&
+            state.settings.autoReconnectRemembered &&
+            state.rememberedDevice != null
+        ) {
+            appendLog(LogDirection.SYS, "回到前台，立即尝试自动回连记忆设备", state.rememberedDevice.ip)
+            scheduleAutoReconnectLoop(initialDelayMs = 150L, resetBackoff = true)
+        }
+    }
+
+    fun onNetworkAvailable() {
+        if (!isAppInForeground) return
+        val prevIp = lastKnownLocalIp
+        refreshNetworkInfo()
+        val currIp = _uiState.value.networkInfo.localIp
+        val ipChanged = prevIp != null && currIp != null && prevIp != currIp
+        val state = _uiState.value
+
+        if (ipChanged || (state.settings.autoScanOnLaunch && !state.isScanning)) {
+            if (state.isScanning || state.settings.autoScanOnLaunch) {
+                startDiscovery(autoStarted = true)
+            }
+        }
+
+        val connected = _uiState.value.connectionState as? ConnectionState.Connected
+        if (connected != null && ipChanged) {
+            val activeGen = connectionGen.value
+            appendLog(
+                LogDirection.SYS,
+                "检测到 Wi-Fi/局域网切换，正在重新连接电视",
+                "localIp: $prevIp -> $currIp"
+            )
+            foregroundProbeJob?.cancel()
+            foregroundProbeJob = scope.launch {
+                connectMutex.withLock {
+                    if (activeGen == connectionGen.value) {
+                        disconnectInternal(silent = true, byUser = false)
+                    }
+                }
+                if (!userDisconnectedThisSession && isAppInForeground) {
+                    scheduleAutoReconnectLoop(initialDelayMs = 200L, resetBackoff = true)
+                }
+            }
+        } else if (connected == null &&
+            !userDisconnectedThisSession &&
+            state.settings.autoReconnectRemembered &&
+            state.rememberedDevice != null
+        ) {
+            appendLog(LogDirection.SYS, "检测到局域网已恢复，尝试自动回连记忆设备", state.rememberedDevice.ip)
+            scheduleAutoReconnectLoop(initialDelayMs = 250L, resetBackoff = true)
+        }
     }
 
     fun addManualDeviceAndConnect(ip: String, name: String) {
@@ -446,8 +710,23 @@ class TcastController {
         if (!isAuto) {
             userDisconnectedThisSession = false
             autoReconnectFailures = 0
+            lastAutoReconnectAttemptMs = 0L
             wakeTvJob?.cancel()
+            autoReconnectJob?.cancel()
+            autoReconnectJob = null
+            startConnectInternal(device = device, isAuto = false, silentConnecting = false)
+            return
         }
+        if (!isAutoConnectInFlight.compareAndSet(false, true)) return
+        val job = startConnectInternal(device = device, isAuto = true, silentConnecting = autoReconnectFailures > 0)
+        job.invokeOnCompletion { isAutoConnectInFlight.value = false }
+    }
+
+    private fun startConnectInternal(
+        device: TcastDevice,
+        isAuto: Boolean,
+        silentConnecting: Boolean
+    ): Job {
         val myGen = connectionGen.updateAndGet { it + 1L }
         connectJob?.cancel()
         val job = scope.launch {
@@ -457,15 +736,14 @@ class TcastController {
                     myGen = myGen,
                     isAuto = isAuto,
                     isWakeProbe = false,
-                    connectTimeoutMs = TCP_CONNECT_TIMEOUT_MS,
-                    handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS
+                    connectTimeoutMs = if (isAuto) AUTO_TCP_CONNECT_TIMEOUT_MS else TCP_CONNECT_TIMEOUT_MS,
+                    handshakeTimeoutMs = if (isAuto) AUTO_HANDSHAKE_TIMEOUT_MS else HANDSHAKE_TIMEOUT_MS,
+                    silentConnecting = silentConnecting
                 )
             }
         }
-        if (isAuto) {
-            job.invokeOnCompletion { isAutoConnectInFlight = false }
-        }
         connectJob = job
+        return job
     }
 
     private suspend fun CoroutineScope.connectAndHandshakeLocked(
@@ -474,25 +752,28 @@ class TcastController {
         isAuto: Boolean,
         isWakeProbe: Boolean,
         connectTimeoutMs: Int,
-        handshakeTimeoutMs: Long
+        handshakeTimeoutMs: Long,
+        silentConnecting: Boolean = false
     ): Boolean {
         if (myGen != connectionGen.value) return false
         var establishedSession: TcpSession? = null
         try {
             disconnectInternal(silent = true, byUser = false)
             negotiatedCryptoMode = CryptoMode.Plain
-            _uiState.update {
-                it.copy(connectionState = ConnectionState.Connecting(device.ip, device.name))
+            if (!silentConnecting) {
+                _uiState.update {
+                    it.copy(connectionState = ConnectionState.Connecting(device.ip, device.name))
+                }
+                appendLog(
+                    LogDirection.SYS,
+                    when {
+                        isWakeProbe -> "尝试直连 TCP 6553 唤醒电视"
+                        isAuto -> "自动回连 TCP 长连接"
+                        else -> "正在建立 TCP 长连接"
+                    },
+                    "${device.ip}:${TcastFraming.TCP_CONTROL_PORT}"
+                )
             }
-            appendLog(
-                LogDirection.SYS,
-                when {
-                    isWakeProbe -> "尝试直连 TCP 6553 唤醒电视"
-                    isAuto -> "自动回连 TCP 长连接"
-                    else -> "正在建立 TCP 长连接"
-                },
-                "${device.ip}:${TcastFraming.TCP_CONTROL_PORT}"
-            )
 
             val handshakeWaiter = CompletableDeferred<TcastCommands.ParsedResponse.Handshake>()
             pendingHandshake = handshakeWaiter
@@ -512,29 +793,19 @@ class TcastController {
                         handshakeWaiter.completeExceptionally(IllegalStateException(reason))
                     }
                     scope.launch {
-                        connectMutex.withLock {
-                            if (myGen != connectionGen.value || tcpSession == null) return@withLock
-                            pendingHandshake = null
-                            heartbeatJob?.cancel()
-                            heartbeatJob = null
-                            tvAppsTimeoutJob?.cancel()
-                            tvAppsTimeoutJob = null
-                            tcpSession = null
-                            drainPendingCommands()
-                            failActiveApkPushes()
-                            _uiState.update {
-                                it.copy(
-                                    connectionState = ConnectionState.Disconnected,
-                                    tvApps = emptyList(),
-                                    isLoadingTvApps = false
-                                )
-                            }
-                            emitToast("设备连接已断开：$reason")
-                            appendLog(LogDirection.ERR, "TCP 连接已断开", reason)
-                        }
+                        handleDeadSession(
+                            session = tcpSession,
+                            generation = myGen,
+                            reason = reason,
+                            silentToast = !isAppInForeground
+                        )
                     }
                 },
-                onLog = { msg -> appendLog(LogDirection.SYS, msg) }
+                onLog = { msg ->
+                    if (!silentConnecting) {
+                        appendLog(LogDirection.SYS, msg)
+                    }
+                }
             )
 
             if (!isActive || myGen != connectionGen.value) {
@@ -556,18 +827,28 @@ class TcastController {
                     )
                 }
                 if (!isAuto && !isWakeProbe) emitToast("连接失败：$msg")
-                appendLog(
-                    if (isWakeProbe) LogDirection.SYS else LogDirection.ERR,
-                    when {
-                        isWakeProbe -> "直连 6553 不可达，准备回退红外/WOL"
-                        isAuto -> "自动回连失败"
-                        else -> "TCP 连接失败"
-                    },
-                    msg
-                )
+                val now = PlatformBridge.currentTimeMillis()
+                val shouldLog = !silentConnecting || (now - lastAutoFailLogMs >= AUTO_FAIL_LOG_THROTTLE_MS)
+                if (shouldLog) {
+                    if (silentConnecting) lastAutoFailLogMs = now
+                    appendLog(
+                        if (isWakeProbe || silentConnecting) LogDirection.SYS else LogDirection.ERR,
+                        when {
+                            isWakeProbe -> "直连 6553 不可达，准备回退红外/WOL"
+                            isAuto -> "自动回连暂未连通（将按退避间隔继续尝试）"
+                            else -> "TCP 连接失败"
+                        },
+                        msg
+                    )
+                }
                 return false
             }
 
+            if (silentConnecting) {
+                _uiState.update {
+                    it.copy(connectionState = ConnectionState.Connecting(device.ip, device.name))
+                }
+            }
             establishedSession = session
             tcpSession = session
             appendLog(LogDirection.TX, "发送 159 协议握手包", TcastFraming.HANDSHAKE_COMMAND)
@@ -699,6 +980,10 @@ class TcastController {
     fun disconnect() {
         userDisconnectedThisSession = true
         wakeTvJob?.cancel()
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        foregroundProbeJob?.cancel()
+        foregroundProbeJob = null
         val myGen = connectionGen.updateAndGet { it + 1L }
         connectJob?.cancel()
         connectJob = scope.launch {
@@ -706,6 +991,45 @@ class TcastController {
                 if (myGen != connectionGen.value) return@withLock
                 disconnectInternal(silent = false, byUser = true)
             }
+        }
+    }
+
+    private suspend fun handleDeadSession(
+        session: TcpSession?,
+        generation: Long,
+        reason: String,
+        silentToast: Boolean
+    ) {
+        var didDisconnect = false
+        connectMutex.withLock {
+            if (generation != connectionGen.value) return@withLock
+            val current = tcpSession ?: return@withLock
+            if (session != null && current !== session) return@withLock
+            pendingHandshake?.cancel()
+            pendingHandshake = null
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+            tvAppsTimeoutJob?.cancel()
+            tvAppsTimeoutJob = null
+            tcpSession = null
+            current.close()
+            drainPendingCommands()
+            failActiveApkPushes()
+            _uiState.update {
+                it.copy(
+                    connectionState = ConnectionState.Disconnected,
+                    tvApps = emptyList(),
+                    isLoadingTvApps = false
+                )
+            }
+            didDisconnect = true
+        }
+        if (didDisconnect) {
+            if (!silentToast) {
+                emitToast("设备连接已断开：$reason")
+            }
+            appendLog(LogDirection.ERR, "TCP 连接已断开", reason)
+            onUnexpectedDisconnect()
         }
     }
 
@@ -754,21 +1078,12 @@ class TcastController {
                     consecutiveFailures++
                     appendLog(LogDirection.ERR, "心跳保活失败 ($consecutiveFailures)", res.exceptionOrNull()?.message.orEmpty())
                     if (consecutiveFailures >= 2 && tcpSession === session && generation == connectionGen.value) {
-                        connectMutex.withLock {
-                            if (tcpSession === session && generation == connectionGen.value) {
-                                tcpSession = null
-                                session.close()
-                                drainPendingCommands()
-                                _uiState.update {
-                                    it.copy(
-                                        connectionState = ConnectionState.Disconnected,
-                                        tvApps = emptyList(),
-                                        isLoadingTvApps = false
-                                    )
-                                }
-                                emitToast("电视心跳超时，连接已断开")
-                            }
-                        }
+                        handleDeadSession(
+                            session = session,
+                            generation = generation,
+                            reason = "电视心跳超时",
+                            silentToast = !isAppInForeground
+                        )
                         break
                     }
                 }
@@ -980,6 +1295,8 @@ class TcastController {
 
         userDisconnectedThisSession = false
         autoReconnectFailures = 0
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
         _uiState.update { it.copy(isWakingTv = true) }
         wakeTvJob?.cancel()
         wakeTvJob = scope.launch {
@@ -1078,6 +1395,14 @@ class TcastController {
                 }
             } finally {
                 _uiState.update { it.copy(isWakingTv = false) }
+                if (_uiState.value.connectionState !is ConnectionState.Connected &&
+                    isAppInForeground &&
+                    !userDisconnectedThisSession &&
+                    _uiState.value.settings.autoReconnectRemembered &&
+                    _uiState.value.rememberedDevice != null
+                ) {
+                    scheduleAutoReconnectLoop(initialDelayMs = 2_000L, resetBackoff = true)
+                }
             }
         }
     }
@@ -1316,6 +1641,13 @@ class TcastController {
     fun setAutoReconnectRemembered(enabled: Boolean) {
         updateSettings { it.copy(autoReconnectRemembered = enabled) }
         appendLog(LogDirection.SYS, if (enabled) "已开启记忆设备自动回连" else "已关闭记忆设备自动回连")
+        if (enabled) {
+            userDisconnectedThisSession = false
+            scheduleAutoReconnectLoop(initialDelayMs = 150L, resetBackoff = true)
+        } else {
+            autoReconnectJob?.cancel()
+            autoReconnectJob = null
+        }
     }
 
     fun setHapticFeedbackEnabled(enabled: Boolean) {
@@ -2653,6 +2985,8 @@ class TcastController {
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()
         wakeTvJob?.cancel()
+        autoReconnectJob?.cancel()
+        foregroundProbeJob?.cancel()
         stopDiscovery(silent = true)
         disconnectInternal(silent = true, byUser = false)
         commandChannel.close()
@@ -2668,12 +3002,13 @@ class TcastController {
     companion object {
         private const val TCP_CONNECT_TIMEOUT_MS = 5_000
         private const val HANDSHAKE_TIMEOUT_MS = 5_000L
+        private const val AUTO_TCP_CONNECT_TIMEOUT_MS = 2_200
+        private const val AUTO_HANDSHAKE_TIMEOUT_MS = 3_000L
         private const val WAKE_TCP_CONNECT_TIMEOUT_MS = 1_800
         private const val WAKE_HANDSHAKE_TIMEOUT_MS = 2_000L
         private const val HEARTBEAT_INTERVAL_MS = 5_000L
         private const val COMMAND_THROTTLE_MS = 40L
-        private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
-        private const val AUTO_RECONNECT_COOLDOWN_MS = 5_000L
+        private const val AUTO_FAIL_LOG_THROTTLE_MS = 60_000L
         private const val SNAPSHOT_MAX_ATTEMPTS = 8
         private const val SNAPSHOT_RETRY_INTERVAL_MS = 2_500L
         private const val TOKEN_REFRESH_FAILURE_COOLDOWN_MS = 15_000L
