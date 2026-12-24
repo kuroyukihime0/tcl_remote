@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [1.8.5] - 2026-12-24
+
+### Changed
+- **CI/CD macOS 构建改为非阻断并切换至 `macos-15`**：将 `Build Desktop (macOS-arm64)` 拆分为独立 Job 并改用 `macos-15` Runner；当 GitHub macOS Runner 出现排队超时/取消时不再阻断 `Android` / `Linux` / `Windows` 自动发布 GitHub Release，macOS 构建成功时自动一并打包上传。
+- 本版本完整包含 `v1.8.2`–`v1.8.4` 的自动重连重构、前后台真回包探活、Android VPN 过滤、更新 SHA-256 严格校验及全端 UI 修复（此前因 macOS Runner 拥堵未自动生成 Release）。
+
 ## [1.8.4] - 2026-12-24
 
 ### Fixed
@@ -220,7 +226,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.4...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.5...develop
+[1.8.5]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.4...v1.8.5
 [1.8.4]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.3...v1.8.4
 [1.8.3]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.1...v1.8.2
