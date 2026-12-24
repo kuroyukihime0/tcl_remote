@@ -63,6 +63,7 @@ actual object PlatformBridge {
     private const val KEY_IP = "remembered_ip"
     private const val KEY_NAME = "remembered_name"
     private const val KEY_MAC = "remembered_mac"
+    private const val KEY_ALT_MAC = "remembered_alt_mac"
     private const val KEY_FUNC = "remembered_func"
     private const val KEY_MANUAL = "remembered_manual"
     private const val KEY_THEME_MODE = "theme_mode"
@@ -222,6 +223,7 @@ actual object PlatformBridge {
             ip = ip,
             name = prefs.getString(KEY_NAME, null)?.ifBlank { "TCL TV ($ip)" } ?: "TCL TV ($ip)",
             mac = prefs.getString(KEY_MAC, null).orEmpty(),
+            altMac = prefs.getString(KEY_ALT_MAC, null).orEmpty(),
             functionCode = prefs.getString(KEY_FUNC, null).orEmpty(),
             isManual = prefs.getBoolean(KEY_MANUAL, false)
         )
@@ -234,6 +236,7 @@ actual object PlatformBridge {
             .putString(KEY_IP, device.ip)
             .putString(KEY_NAME, device.name)
             .putString(KEY_MAC, device.mac)
+            .putString(KEY_ALT_MAC, device.altMac)
             .putString(KEY_FUNC, device.functionCode)
             .putBoolean(KEY_MANUAL, device.isManual)
             .apply()

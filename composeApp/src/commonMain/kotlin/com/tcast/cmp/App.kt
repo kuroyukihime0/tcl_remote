@@ -126,6 +126,8 @@ import kotlin.math.abs
 fun App(
     isAppInForeground: Boolean = true,
     networkReconnectTick: Long = 0L,
+    networkLostTick: Long = 0L,
+    foregroundResumeTick: Long = 0L,
     onRegisterBackInterceptor: ((() -> Boolean)?) -> Unit = {},
     onSystemBarThemeChanged: (useDarkBars: Boolean) -> Unit = {}
 ) {
@@ -165,6 +167,18 @@ fun App(
     LaunchedEffect(networkReconnectTick) {
         if (networkReconnectTick > 0L) {
             controller.onNetworkAvailable()
+        }
+    }
+
+    LaunchedEffect(networkLostTick) {
+        if (networkLostTick > 0L) {
+            controller.onNetworkLost()
+        }
+    }
+
+    LaunchedEffect(foregroundResumeTick) {
+        if (foregroundResumeTick > 0L) {
+            controller.onForegroundResumeHint()
         }
     }
 

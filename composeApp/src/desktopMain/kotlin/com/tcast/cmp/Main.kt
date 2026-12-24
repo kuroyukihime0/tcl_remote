@@ -3,6 +3,7 @@ package com.tcast.cmp
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,12 +35,14 @@ fun main() = application {
         title = "TcastDeck · TCL 局域网与云端遥控控制台"
     ) {
         var isWindowForeground by remember { mutableStateOf(true) }
+        var foregroundResumeTick by remember { mutableLongStateOf(0L) }
 
         LaunchedEffect(window) {
             window.minimumSize = Dimension(680, 560)
         }
 
         DisposableEffect(window) {
+            var hasSeenInitialActivate = false
             val listener = object : WindowAdapter() {
                 override fun windowIconified(e: WindowEvent?) {
                     isWindowForeground = false
@@ -48,11 +51,23 @@ fun main() = application {
                 override fun windowDeiconified(e: WindowEvent?) {
                     isWindowForeground = true
                 }
+
+                override fun windowActivated(e: WindowEvent?) {
+                    if (!hasSeenInitialActivate) {
+                        hasSeenInitialActivate = true
+                        return
+                    }
+                    isWindowForeground = true
+                    foregroundResumeTick++
+                }
             }
             window.addWindowListener(listener)
             onDispose { window.removeWindowListener(listener) }
         }
 
-        App(isAppInForeground = isWindowForeground)
+        App(
+            isAppInForeground = isWindowForeground,
+            foregroundResumeTick = foregroundResumeTick
+        )
     }
 }
