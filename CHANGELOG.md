@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.8.4] - 2026-12-24
+
+### Fixed
+- **全量独立审查问题修复（15 项 P1 + 核心 P2 稳定性与交互加固）**：
+  - **协议探活与心跳并发加固**：以递增 `rxSeq` 替代单槽 `pendingAliveProbe` 彻底消除并发探活互相覆写导致的误断开；修复锁屏/后台超过 16 秒回前台时心跳未等待当次 `150>>` 回包即误杀健康连接的问题；强制断连清理脱离可取消的 `foregroundProbeJob`；补齐自动重连取消时子任务同步取消、云端刷新与登出竞态、更新下载取消与 `expectedSeq` 校验、APK 推送发送失败与进度匹配、跨设备截屏残留、占位 MAC 过滤及 `CloudQrParser` 输入校验；
+  - **Android VPN 过滤、网络回调隔离与安全校验收紧**：`getLanNetworkInfo()` 与 `NetworkCallback` 排除 VPN 虚拟网络（修复开启 Clash/Tailscale 等 VPN 时误用隧道 IP 及 `onLost` 失效），网络回调按实例隔离并补齐前后台检查；应用内更新 SHA-256 与 APK 签名校验改为 Fail-Closed 并校验 `Content-Length` 及全链路取消状态；`TclCloudApiClient.downloadBytes` URL 解析纳入异常捕获；Desktop 属性文件改为加锁原子替换并增加 Windows 虚拟网卡 `displayName` 过滤；收紧 `cd.yml` Tag 正则并统一本地与 CI 的 `versionCode` 推导规则（`10804`）；
+  - **UI 与跨端体验修复**：修复 `TerminalScreen` 桌面滚轮上翻历史被拉回与移动端「回到底部」胶囊卡死、亮色模式终端发送按钮禁用态隐身、软键盘弹出自动贴底；修复 `DevicesScreen` 握手中「点亮」误触；修复 Android 大屏/折叠屏（`useRail`）终端页状态栏反色与底部导航栏 Insets 遮挡；统一 `AlertDialog` 主题底色（`surfaceContainerHigh`），优化全局更新弹窗滚动与失败兜底、`RemoteScreen` 电源禁用态/弹窗同步、`AppsScreen` 安装进度条与百分比、`CloudRemoteScreen` 窄屏换行与验证码取消。
+
 ## [1.8.3] - 2026-12-24
 
 ### Fixed
@@ -212,7 +220,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.3...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.4...develop
+[1.8.4]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.3...v1.8.4
 [1.8.3]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.0...v1.8.1
