@@ -171,6 +171,7 @@ actual object PlatformBridge {
                 ip = ip,
                 name = props.getProperty("name").orEmpty().ifBlank { "TCL TV ($ip)" },
                 mac = props.getProperty("mac").orEmpty(),
+                altMac = props.getProperty("altMac").orEmpty(),
                 functionCode = props.getProperty("functionCode").orEmpty(),
                 isManual = props.getProperty("isManual") == "true"
             )
@@ -183,6 +184,7 @@ actual object PlatformBridge {
                 setProperty("ip", device.ip)
                 setProperty("name", device.name)
                 setProperty("mac", device.mac)
+                setProperty("altMac", device.altMac)
                 setProperty("functionCode", device.functionCode)
                 setProperty("isManual", device.isManual.toString())
             }

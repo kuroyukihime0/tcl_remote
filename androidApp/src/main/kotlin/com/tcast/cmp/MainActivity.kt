@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -35,8 +36,10 @@ import com.tcast.cmp.protocol.LocalApkItem
 import com.tcast.cmp.protocol.UpdateInstallResult
 import java.io.File
 import java.lang.ref.WeakReference
+import java.net.Inet4Address
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -52,9 +55,9 @@ class MainActivity : ComponentActivity() {
     private var ignoreConfigChangeClose: Boolean = false
     private var isAppInForeground by mutableStateOf(true)
     private var networkReconnectTick by mutableLongStateOf(0L)
+    private var networkLostTick by mutableLongStateOf(0L)
     private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile
-    private var lastLanNetworkHandle: Long = 0L
+    private val activeLanNetworks = ConcurrentHashMap<Long, String>()
 
     companion object {
         private const val MAX_APK_SIZE_BYTES = 512L * 1024L * 1024L
@@ -271,6 +274,7 @@ class MainActivity : ComponentActivity() {
             App(
                 isAppInForeground = isAppInForeground,
                 networkReconnectTick = networkReconnectTick,
+                networkLostTick = networkLostTick,
                 onRegisterBackInterceptor = { interceptor ->
                     backInterceptor = interceptor
                     backCallback.isEnabled = interceptor != null
@@ -299,17 +303,31 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    private fun extractSiteLocalIpv4(lp: LinkProperties?): String {
+        if (lp == null) return ""
+        return lp.linkAddresses
+            .mapNotNull { it.address as? Inet4Address }
+            .firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+            ?.hostAddress
+            .orEmpty()
+    }
+
     private fun registerLanNetworkCallback() {
         if (registeredNetworkCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val activeLanHandle = runCatching {
-            cm.activeNetwork?.takeIf { net ->
-                val caps = cm.getNetworkCapabilities(net)
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
-            }?.networkHandle
-        }.getOrNull() ?: 0L
-        lastLanNetworkHandle = activeLanHandle
+        activeLanNetworks.clear()
+        runCatching {
+            val allNets = (listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()).distinct()
+            for (net in allNets) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) {
+                    val ip = extractSiteLocalIpv4(cm.getLinkProperties(net))
+                    activeLanNetworks[net.networkHandle] = ip
+                }
+            }
+        }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
@@ -317,9 +335,29 @@ class MainActivity : ComponentActivity() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val handle = network.networkHandle
-                val prev = lastLanNetworkHandle
-                lastLanNetworkHandle = handle
-                if (prev == handle) return
+                val ip = runCatching { extractSiteLocalIpv4(cm.getLinkProperties(network)) }.getOrDefault("")
+                val existed = activeLanNetworks.putIfAbsent(handle, ip) != null
+                if (existed) {
+                    if (ip.isNotEmpty()) {
+                        val prevIp = activeLanNetworks.put(handle, ip).orEmpty()
+                        if (prevIp == ip) return
+                    } else {
+                        return
+                    }
+                }
+                runOnUiThread {
+                    if (isAppInForeground && !isFinishing && !isDestroyed) {
+                        networkReconnectTick++
+                    }
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val handle = network.networkHandle
+                val newIp = extractSiteLocalIpv4(linkProperties)
+                if (newIp.isEmpty()) return
+                val prevIp = activeLanNetworks.put(handle, newIp).orEmpty()
+                if (prevIp == newIp) return
                 runOnUiThread {
                     if (isAppInForeground && !isFinishing && !isDestroyed) {
                         networkReconnectTick++
@@ -328,8 +366,13 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onLost(network: Network) {
-                if (lastLanNetworkHandle == network.networkHandle) {
-                    lastLanNetworkHandle = 0L
+                activeLanNetworks.remove(network.networkHandle)
+                if (activeLanNetworks.isEmpty()) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            networkLostTick++
+                        }
+                    }
                 }
             }
         }
@@ -342,6 +385,7 @@ class MainActivity : ComponentActivity() {
     private fun unregisterLanNetworkCallback() {
         val cb = registeredNetworkCallback ?: return
         registeredNetworkCallback = null
+        activeLanNetworks.clear()
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         runCatching { cm.unregisterNetworkCallback(cb) }
     }

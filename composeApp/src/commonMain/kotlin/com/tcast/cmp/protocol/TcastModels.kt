@@ -9,10 +9,21 @@ data class TcastDevice(
     val ip: String,
     val name: String,
     val mac: String = "",
+    val altMac: String = "",
     val functionCode: String = "",
     val lastSeenMs: Long = 0L,
     val isManual: Boolean = false
-)
+) {
+    fun allNormalizedMacs(): Set<String> = buildSet {
+        normalizeMac(mac).takeIf { it.isNotEmpty() }?.let(::add)
+        normalizeMac(altMac).takeIf { it.isNotEmpty() }?.let(::add)
+    }
+
+    companion object {
+        fun normalizeMac(raw: String): String =
+            raw.trim().replace(":", "").replace("-", "").lowercase()
+    }
+}
 
 data class TvHandshakeInfo(
     val clientType: String = "",
