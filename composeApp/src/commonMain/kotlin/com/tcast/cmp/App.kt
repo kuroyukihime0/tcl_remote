@@ -124,6 +124,8 @@ import kotlin.math.abs
 
 @Composable
 fun App(
+    isAppInForeground: Boolean = true,
+    networkReconnectTick: Long = 0L,
     onRegisterBackInterceptor: ((() -> Boolean)?) -> Unit = {},
     onSystemBarThemeChanged: (useDarkBars: Boolean) -> Unit = {}
 ) {
@@ -149,6 +151,20 @@ fun App(
         onDispose {
             onRegisterBackInterceptor(null)
             controller.dispose()
+        }
+    }
+
+    LaunchedEffect(isAppInForeground) {
+        if (isAppInForeground) {
+            controller.onAppForeground()
+        } else {
+            controller.onAppBackground()
+        }
+    }
+
+    LaunchedEffect(networkReconnectTick) {
+        if (networkReconnectTick > 0L) {
+            controller.onNetworkAvailable()
         }
     }
 
