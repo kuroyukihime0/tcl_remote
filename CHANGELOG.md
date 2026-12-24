@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.8.3] - 2026-12-24
+
+### Fixed
+- **修复独立审查发现的全部 15 项重连与生命周期问题（2 P0 + 8 P1 + 5 P2）**：
+  - **真回包双阶段探活与静默半开看门狗**：回到前台、局域网恢复及桌面窗口激活时改为等待电视真实 RX 回包（先发 `150>>` 等 1.2s，未回再发 `159>>` 等 2.0s），超时立即判定半开连接并自动重连；心跳循环同步校验 `lastRxAtMs`，解决电视直接断电或后台 NAT 丢包无 RST 导致的长期假在线；
+  - **补齐断网 / 同 IP 重连 / 无网转有网三大网络切换盲区**：Android `NetworkCallback` 改用全网遍历（修复 VPN / 无外网 Wi-Fi 下每次回前台误触发）、补充 `onLinkPropertiesChanged` 与 `onLost` 回调，并处理回前台 `currIp == null` 离线断开、桌面端 `windowActivated` 休眠唤醒恢复；
+  - **消除并发竞态与孤儿自动连接**：改用带 Token CAS 归属校验的 `activeAutoConnectToken` 并在忘记设备、切后台、关闭自动回连时同步取消在途自动 `connectJob`，彻底避免“忘记设备复活”和后台偷连；修复 `wakeUpTv` 被手动切连取消时误调回连以及 `onDeviceFound`/`onDeviceOffline` 乱序误删；
+  - **双网卡 MAC 集合持久化与重新上线秒连**：`TcastDevice` 新增并持久化 `altMac`（同时保留 UDP 广播 MAC 与 `159>> activeMac`），杜绝双网卡 DHCP 换 IP 失配及同 IP 误连他机；扩展重新上线阈值（≥10s 间隔即穿透退避秒连）并在回前台/切网时清理过期设备，同时立即持久化 DHCP 新 IP；
+  - **UDP 扫描重建增强与交互细节打磨**：连续 3 次发包失败或绑定接口 IP 变更时自动重建 Socket，发包失败优先使用刚刷新的定向广播地址；修复双倍退避等待、`159>>` 二次握手丢失 `TvHandshakeInfo`、以及 `Connecting` 握手期间遥控页误触电源键将刚开机电视反手关机的风险。
+
 ## [1.8.2] - 2026-12-24
 
 ### Fixed
@@ -202,7 +212,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.2...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.3...develop
+[1.8.3]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.2...v1.8.3
 [1.8.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.3...v1.8.0
