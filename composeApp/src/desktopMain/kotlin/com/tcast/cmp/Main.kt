@@ -42,7 +42,7 @@ fun main() = application {
         }
 
         DisposableEffect(window) {
-            var hasSeenInitialActivate = false
+            var hasSeenInitialActivate = window.isActive
             val listener = object : WindowAdapter() {
                 override fun windowIconified(e: WindowEvent?) {
                     isWindowForeground = false
@@ -57,8 +57,11 @@ fun main() = application {
                         hasSeenInitialActivate = true
                         return
                     }
-                    isWindowForeground = true
-                    foregroundResumeTick++
+                    if (!isWindowForeground) {
+                        isWindowForeground = true
+                    } else {
+                        foregroundResumeTick++
+                    }
                 }
             }
             window.addWindowListener(listener)

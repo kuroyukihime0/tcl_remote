@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -109,29 +108,29 @@ fun TerminalScreen(
         }
     }
 
+    var programmaticScrolling by remember { mutableStateOf(false) }
+
     LaunchedEffect(listState) {
-        var userDragging = false
-        launch {
-            listState.interactionSource.interactions.collect { interaction ->
-                when (interaction) {
-                    is DragInteraction.Start -> userDragging = true
-                    is DragInteraction.Stop, is DragInteraction.Cancel -> userDragging = false
-                }
-            }
-        }
-        snapshotFlow { listState.canScrollForward to userDragging }
-            .collect { (canScrollForward, dragging) ->
-                if (dragging && canScrollForward) {
-                    autoFollow = false
-                } else if (!canScrollForward && !dragging) {
-                    autoFollow = true
+        snapshotFlow { listState.canScrollForward to listState.isScrollInProgress }
+            .collect { (canScrollForward, scrolling) ->
+                if (!programmaticScrolling) {
+                    if (scrolling && canScrollForward) {
+                        autoFollow = false
+                    } else if (!canScrollForward && !scrolling) {
+                        autoFollow = true
+                    }
                 }
             }
     }
 
-    LaunchedEffect(visibleLogs.lastOrNull()?.id, autoFollow) {
+    LaunchedEffect(visibleLogs.lastOrNull()?.id, autoFollow, isImeVisible) {
         if (autoFollow && visibleLogs.isNotEmpty()) {
-            listState.scrollToItem(visibleLogs.lastIndex)
+            programmaticScrolling = true
+            try {
+                listState.scrollToItem(visibleLogs.lastIndex)
+            } finally {
+                programmaticScrolling = false
+            }
         }
     }
 
@@ -445,7 +444,8 @@ fun TerminalScreen(
                     focusedContainerColor = ext.terminalSurface,
                     unfocusedContainerColor = ext.terminalSurface,
                     focusedTextColor = Color(0xFFF8FAFC),
-                    unfocusedTextColor = Color(0xFFF8FAFC)
+                    unfocusedTextColor = Color(0xFFF8FAFC),
+                    cursorColor = Color(0xFF38BDF8)
                 ),
                 modifier = Modifier.weight(1f)
             )
@@ -455,7 +455,9 @@ fun TerminalScreen(
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Color(0xFF1D4ED8),
-                    contentColor = Color.White
+                    contentColor = Color.White,
+                    disabledContainerColor = Color(0xFF1E293B),
+                    disabledContentColor = Color(0xFF64748B)
                 ),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
             ) {

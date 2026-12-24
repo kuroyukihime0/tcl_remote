@@ -20,8 +20,13 @@ data class TcastDevice(
     }
 
     companion object {
-        fun normalizeMac(raw: String): String =
-            raw.trim().replace(":", "").replace("-", "").lowercase()
+        private val INVALID_MACS = setOf("000000000000", "020000000000", "ffffffffffff")
+
+        fun normalizeMac(raw: String): String {
+            val clean = raw.trim().replace(":", "").replace("-", "").lowercase()
+            if (clean.length != 12 || !clean.all { it in '0'..'9' || it in 'a'..'f' }) return ""
+            return if (clean in INVALID_MACS) "" else clean
+        }
     }
 }
 

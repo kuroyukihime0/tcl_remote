@@ -112,6 +112,9 @@ actual object PlatformBridge {
                 val networks = listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()
                 for (net in networks.distinct()) {
                     val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    ) continue
                     if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                         !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
                     ) continue
@@ -133,6 +136,7 @@ actual object PlatformBridge {
     }
 
     private fun computeBroadcast(ipBytes: ByteArray, prefixLen: Int): String {
+        if (prefixLen >= 31) return "255.255.255.255"
         val mask = if (prefixLen <= 0) 0 else (-1 shl (32 - prefixLen.coerceAtMost(32)))
         val ipInt = ((ipBytes[0].toInt() and 0xFF) shl 24) or
             ((ipBytes[1].toInt() and 0xFF) shl 16) or

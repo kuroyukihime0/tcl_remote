@@ -164,6 +164,12 @@ fun RemoteScreen(
         onTouchpadModeChanged(modeIndex == 1)
     }
 
+    LaunchedEffect(isConnected) {
+        if (!isConnected) {
+            showPowerConfirm = false
+        }
+    }
+
     val submitText = {
         if (inputText.isNotBlank() && onSendText(inputText)) {
             inputText = ""
@@ -354,6 +360,7 @@ fun RemoteScreen(
                     modeIndex = modeIndex,
                     isConnected = isConnected || isIrMode,
                     isIrMode = isIrMode,
+                    powerEnabled = !state.isWakingTv && !isConnecting,
                     onModeChange = { modeIndex = it },
                     onSendKey = triggerKey,
                     onRequestPower = handlePowerRequest,
@@ -376,6 +383,7 @@ fun RemoteScreen(
                 modeIndex = modeIndex,
                 isConnected = isConnected || isIrMode,
                 isIrMode = isIrMode,
+                powerEnabled = !state.isWakingTv && !isConnecting,
                 onModeChange = { modeIndex = it },
                 onSendKey = triggerKey,
                 onRequestPower = handlePowerRequest,
@@ -424,6 +432,7 @@ private fun RemoteCoreCard(
     modeIndex: Int,
     isConnected: Boolean,
     isIrMode: Boolean,
+    powerEnabled: Boolean,
     onModeChange: (Int) -> Unit,
     onSendKey: (RemoteKey) -> Unit,
     onRequestPower: () -> Unit,
@@ -446,6 +455,7 @@ private fun RemoteCoreCard(
                 icon = Icons.Rounded.PowerSettingsNew,
                 label = if (isIrMode) "红外电源" else "电源",
                 tint = if (isIrMode) ext.semanticAmber else ext.semanticRed,
+                enabled = powerEnabled,
                 onClick = onRequestPower
             )
         }
@@ -973,20 +983,22 @@ private fun PillActionIcon(
     icon: ImageVector,
     label: String,
     tint: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val ext = TcastThemeTokens.colors
+    val effectiveTint = if (enabled) tint else ext.textSecondary.copy(alpha = 0.65f)
     Row(
         modifier = Modifier
             .clip(CircleShape)
-            .background(tint.copy(alpha = ext.accentBadgeAlpha))
-            .clickable(onClick = onClick)
+            .background(effectiveTint.copy(alpha = ext.accentBadgeAlpha))
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = tint, maxLines = 1, softWrap = false)
+        Icon(icon, contentDescription = null, tint = effectiveTint, modifier = Modifier.size(18.dp))
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = effectiveTint, maxLines = 1, softWrap = false)
     }
 }
 

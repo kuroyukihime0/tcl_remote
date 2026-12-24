@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
@@ -73,9 +74,11 @@ class TcastController {
     private val _uiState = MutableStateFlow(TcastUiState())
     val uiState: StateFlow<TcastUiState> = _uiState.asStateFlow()
 
+    @Volatile
     private var discoverySession: DiscoverySession? = null
     @Volatile
     private var tcpSession: TcpSession? = null
+    @Volatile
     private var connectJob: Job? = null
     @Volatile
     private var heartbeatJob: Job? = null
@@ -104,8 +107,7 @@ class TcastController {
     private var negotiatedCryptoMode: CryptoMode = CryptoMode.Plain
     @Volatile
     private var pendingHandshake: CompletableDeferred<TcastCommands.ParsedResponse.Handshake>? = null
-    @Volatile
-    private var pendingAliveProbe: CompletableDeferred<Unit>? = null
+    private val rxSeq = MutableStateFlow(0L)
     @Volatile
     private var lastRxAtMs: Long = 0L
     @Volatile
@@ -315,7 +317,7 @@ class TcastController {
             if (autoStarted) "启动自动后台扫描" else "开始局域网 UDP 广播扫描",
             "localIp=${info.localIp ?: "auto"} broadcast=${info.broadcastIp ?: "255.255.255.255"}:${TcastFraming.UDP_DISCOVERY_PORT}"
         )
-        discoverySession = PlatformBridge.startUdpDiscovery(
+        val newSession = PlatformBridge.startUdpDiscovery(
             networkInfo = info,
             onDeviceFound = { device ->
                 if (discoveryGen.value != myGen) return@startUdpDiscovery
@@ -415,6 +417,11 @@ class TcastController {
                 }
             }
         )
+        if (discoveryGen.value != myGen) {
+            newSession.stop()
+        } else {
+            discoverySession = newSession
+        }
     }
 
     fun stopDiscovery(silent: Boolean = false) {
@@ -616,6 +623,9 @@ class TcastController {
                 try {
                     job.join()
                 } finally {
+                    if (!isActive) {
+                        job.cancel()
+                    }
                     if (activeAutoConnectJobRef === job) {
                         activeAutoConnectJobRef = null
                     }
@@ -647,18 +657,17 @@ class TcastController {
         val useEncrypt = negotiatedCryptoMode == CryptoMode.LegacyAes
 
         // Stage 1: send lightweight 150>> IsOnline heartbeat and wait for any RX
-        val stage1Waiter = CompletableDeferred<Unit>()
-        pendingAliveProbe = stage1Waiter
+        val seqBeforeStage1 = rxSeq.value
         val stage1Send = session.sendCommand(TcastFraming.HEARTBEAT_COMMAND, encrypt = useEncrypt)
         if (stage1Send.isFailure) {
-            if (pendingAliveProbe === stage1Waiter) pendingAliveProbe = null
             val errMsg = stage1Send.exceptionOrNull()?.message ?: "连接已失效"
             appendLog(LogDirection.ERR, "$logPrefix 探活发送失败，立即触发重连", errMsg)
             handleDeadSession(session, generation, reason = errMsg, silentToast = true)
             return
         }
-        val stage1Ack = withTimeoutOrNull(PROBE_HEARTBEAT_WAIT_MS) { stage1Waiter.await() }
-        if (pendingAliveProbe === stage1Waiter) pendingAliveProbe = null
+        val stage1Ack = withTimeoutOrNull(PROBE_HEARTBEAT_WAIT_MS) {
+            rxSeq.first { it > seqBeforeStage1 }
+        }
         if (stage1Ack != null) {
             appendLog(LogDirection.SYS, "$logPrefix 探活正常 (150>>)")
             return
@@ -666,18 +675,17 @@ class TcastController {
         if (tcpSession !== session || generation != connectionGen.value) return
 
         // Stage 2: fallback to 159>> (universally answered by all TCL TV firmware without TV toast)
-        val stage2Waiter = CompletableDeferred<Unit>()
-        pendingAliveProbe = stage2Waiter
+        val seqBeforeStage2 = rxSeq.value
         val stage2Send = session.sendCommand(TcastFraming.HANDSHAKE_COMMAND, encrypt = false)
         if (stage2Send.isFailure) {
-            if (pendingAliveProbe === stage2Waiter) pendingAliveProbe = null
             val errMsg = stage2Send.exceptionOrNull()?.message ?: "连接已失效"
             appendLog(LogDirection.ERR, "$logPrefix 探活发送失败，立即触发重连", errMsg)
             handleDeadSession(session, generation, reason = errMsg, silentToast = true)
             return
         }
-        val stage2Ack = withTimeoutOrNull(PROBE_HANDSHAKE_WAIT_MS) { stage2Waiter.await() }
-        if (pendingAliveProbe === stage2Waiter) pendingAliveProbe = null
+        val stage2Ack = withTimeoutOrNull(PROBE_HANDSHAKE_WAIT_MS) {
+            rxSeq.first { it > seqBeforeStage2 }
+        }
         if (stage2Ack != null) {
             appendLog(LogDirection.SYS, "$logPrefix 探活正常 (159>>)")
             return
@@ -704,7 +712,9 @@ class TcastController {
             "localIp: ${prevIp ?: "-"} -> ${currIp ?: "离线"}"
         )
         foregroundProbeJob?.cancel()
-        foregroundProbeJob = scope.launch {
+        foregroundProbeJob = null
+        // Use an independent coroutine so subsequent probes or background transitions cannot cancel mandatory disconnect cleanup
+        scope.launch {
             var didDisconnect = false
             connectMutex.withLock {
                 if (activeGen == connectionGen.value && tcpSession != null) {
@@ -836,7 +846,8 @@ class TcastController {
         val activeGen = connectionGen.value
         appendLog(LogDirection.ERR, "系统局域网已断开", "目标设备=${connected.device.name} (${connected.device.ip})")
         foregroundProbeJob?.cancel()
-        foregroundProbeJob = scope.launch {
+        foregroundProbeJob = null
+        scope.launch {
             handleDeadSession(activeSession, activeGen, reason = "局域网已断开", silentToast = !isAppInForeground)
         }
     }
@@ -974,6 +985,13 @@ class TcastController {
         silentConnecting: Boolean = false
     ): Boolean {
         if (myGen != connectionGen.value) return false
+        if (isAuto && (!isAppInForeground ||
+                userDisconnectedThisSession ||
+                !_uiState.value.settings.autoReconnectRemembered ||
+                _uiState.value.rememberedDevice == null)
+        ) {
+            return false
+        }
         var establishedSession: TcpSession? = null
         try {
             disconnectInternal(silent = true, byUser = false)
@@ -1221,8 +1239,6 @@ class TcastController {
             if (session != null && current !== session) return@withLock
             pendingHandshake?.cancel()
             pendingHandshake = null
-            pendingAliveProbe?.cancel()
-            pendingAliveProbe = null
             heartbeatJob?.cancel()
             heartbeatJob = null
             tvAppsTimeoutJob?.cancel()
@@ -1255,8 +1271,6 @@ class TcastController {
         }
         pendingHandshake?.cancel()
         pendingHandshake = null
-        pendingAliveProbe?.cancel()
-        pendingAliveProbe = null
         heartbeatJob?.cancel()
         heartbeatJob = null
         tvAppsTimeoutJob?.cancel()
@@ -1287,6 +1301,7 @@ class TcastController {
             while (isActive && tcpSession === session && generation == connectionGen.value) {
                 delay(HEARTBEAT_INTERVAL_MS)
                 if (tcpSession !== session || generation != connectionGen.value) break
+                val seqBeforeSend = rxSeq.value
                 val useEncrypt = negotiatedCryptoMode == CryptoMode.LegacyAes
                 val res = session.sendCommand(TcastFraming.HEARTBEAT_COMMAND, encrypt = useEncrypt)
                 if (res.isSuccess) {
@@ -1294,23 +1309,40 @@ class TcastController {
                     appendLog(LogDirection.TX, "心跳保活", TcastFraming.HEARTBEAT_COMMAND)
                     val silenceMs = PlatformBridge.currentTimeMillis() - lastRxAtMs
                     if (tvRepliedToHeartbeat && silenceMs >= HEARTBEAT_RX_TIMEOUT_MS) {
-                        handleDeadSession(
-                            session = session,
-                            generation = generation,
-                            reason = "电视心跳无响应",
-                            silentToast = !isAppInForeground
-                        )
-                        break
+                        // Give the just-sent 150>> a real round-trip window (handles resume after >=16s OS sleep)
+                        val hbAck = withTimeoutOrNull(PROBE_HEARTBEAT_WAIT_MS) {
+                            rxSeq.first { it > seqBeforeSend }
+                        }
+                        if (hbAck == null && tcpSession === session && generation == connectionGen.value) {
+                            val seqBeforeFallback = rxSeq.value
+                            val fallbackRes = session.sendCommand(TcastFraming.HANDSHAKE_COMMAND, encrypt = false)
+                            val fallbackAck = if (fallbackRes.isSuccess) {
+                                withTimeoutOrNull(PROBE_HANDSHAKE_WAIT_MS) {
+                                    rxSeq.first { it > seqBeforeFallback }
+                                }
+                            } else {
+                                null
+                            }
+                            if (fallbackAck == null && tcpSession === session && generation == connectionGen.value) {
+                                handleDeadSession(
+                                    session = session,
+                                    generation = generation,
+                                    reason = "电视心跳无响应",
+                                    silentToast = !isAppInForeground
+                                )
+                                break
+                            }
+                        }
                     } else if (!tvRepliedToHeartbeat && silenceMs >= LEGACY_SILENCE_PROBE_MS) {
-                        val probeWaiter = CompletableDeferred<Unit>()
-                        pendingAliveProbe = probeWaiter
+                        val seqBeforeProbe = rxSeq.value
                         val probeRes = session.sendCommand(TcastFraming.HANDSHAKE_COMMAND, encrypt = false)
                         val ack = if (probeRes.isSuccess) {
-                            withTimeoutOrNull(PROBE_HANDSHAKE_WAIT_MS) { probeWaiter.await() }
+                            withTimeoutOrNull(PROBE_HANDSHAKE_WAIT_MS) {
+                                rxSeq.first { it > seqBeforeProbe }
+                            }
                         } else {
                             null
                         }
-                        if (pendingAliveProbe === probeWaiter) pendingAliveProbe = null
                         if (ack == null && tcpSession === session && generation == connectionGen.value) {
                             handleDeadSession(
                                 session = session,
@@ -1344,7 +1376,7 @@ class TcastController {
         if (raw.trimStart().startsWith("150>>")) {
             tvRepliedToHeartbeat = true
         }
-        pendingAliveProbe?.complete(Unit)
+        rxSeq.update { it + 1L }
         appendLog(LogDirection.RX, "收到电视响应", raw)
         when (val parsed = TcastCommands.parseResponse(raw)) {
             is TcastCommands.ParsedResponse.Handshake -> {
@@ -1394,11 +1426,22 @@ class TcastController {
                 var matchedIds = emptyList<String>()
                 _uiState.update { state ->
                     val ids = mutableListOf<String>()
+                    val hasActivePkgMatch = !hasMd5 && parsed.pkgName.isNotBlank() && state.localApks.any {
+                        it.packageName.equals(parsed.pkgName, ignoreCase = true) &&
+                            (it.status == ApkPushStatus.Serving ||
+                                it.status == ApkPushStatus.Downloading ||
+                                it.status == ApkPushStatus.Installing)
+                    }
                     val updated = state.localApks.map { item ->
                         val matched = if (hasMd5) {
                             item.md5.equals(parsed.md5, ignoreCase = true)
+                        } else if (parsed.pkgName.isNotBlank() && item.packageName.equals(parsed.pkgName, ignoreCase = true)) {
+                            !hasActivePkgMatch ||
+                                item.status == ApkPushStatus.Serving ||
+                                item.status == ApkPushStatus.Downloading ||
+                                item.status == ApkPushStatus.Installing
                         } else {
-                            parsed.pkgName.isNotBlank() && item.packageName.equals(parsed.pkgName, ignoreCase = true)
+                            false
                         }
                         if (matched) {
                             ids.add(item.id)
@@ -1505,7 +1548,12 @@ class TcastController {
     }
 
     fun sendRemoteKey(key: RemoteKey) {
-        if (_uiState.value.connectionState !is ConnectionState.Connected && PlatformBridge.hasIrEmitter) {
+        val conn = _uiState.value.connectionState
+        if (conn is ConnectionState.Connecting) {
+            emitToast("正在连接电视，请稍候")
+            return
+        }
+        if (conn !is ConnectionState.Connected && PlatformBridge.hasIrEmitter) {
             scope.launch {
                 val ok = irMutex.withLock { PlatformBridge.sendIrKey(key) }
                 if (ok) {
@@ -1520,7 +1568,12 @@ class TcastController {
     }
 
     fun sendShortcut(shortcut: QuickShortcut) {
-        if (_uiState.value.connectionState !is ConnectionState.Connected && PlatformBridge.hasIrEmitter) {
+        val conn = _uiState.value.connectionState
+        if (conn is ConnectionState.Connecting) {
+            emitToast("正在连接电视，请稍候")
+            return
+        }
+        if (conn !is ConnectionState.Connected && PlatformBridge.hasIrEmitter) {
             if (shortcut == QuickShortcut.SignalSource || shortcut == QuickShortcut.SystemSettings) {
                 scope.launch {
                     val ok = irMutex.withLock { PlatformBridge.sendIrShortcut(shortcut) }
@@ -1539,7 +1592,6 @@ class TcastController {
     }
 
     fun wakeUpTv(target: TcastDevice? = null) {
-        if (_uiState.value.isWakingTv) return
         val connected = _uiState.value.connectionState as? ConnectionState.Connected
         if (connected != null && (target == null || target.ip == connected.device.ip)) {
             sendRawCommand(TcastCommands.keyCode(RemoteKey.Power), label = "电源点亮指令 (149>>20)")
@@ -1560,12 +1612,23 @@ class TcastController {
             return
         }
 
+        var claimed = false
+        _uiState.update { state ->
+            if (state.isWakingTv) {
+                state
+            } else {
+                claimed = true
+                state.copy(isWakingTv = true)
+            }
+        }
+        if (!claimed) return
+
         userDisconnectedThisSession = false
         autoReconnectFailures = 0
         cancelActiveAutoConnect()
-        _uiState.update { it.copy(isWakingTv = true) }
         wakeTvJob?.cancel()
-        wakeTvJob = scope.launch {
+        lateinit var currentWakeJob: Job
+        currentWakeJob = scope.launch {
             var wasCancelled = false
             try {
                 // 1) Fast-probe direct TCP 6553 when we know the TV's IP (handles shallow standby where UDP discovery sleeps)
@@ -1664,7 +1727,9 @@ class TcastController {
                 wasCancelled = true
                 throw ce
             } finally {
-                _uiState.update { it.copy(isWakingTv = false) }
+                if (wakeTvJob === currentWakeJob) {
+                    _uiState.update { it.copy(isWakingTv = false) }
+                }
                 val currentConn = _uiState.value.connectionState
                 if (!wasCancelled &&
                     currentConn !is ConnectionState.Connected &&
@@ -1678,6 +1743,7 @@ class TcastController {
                 }
             }
         }
+        wakeTvJob = currentWakeJob
     }
 
     fun sendTextInput(text: String): Boolean {
@@ -1859,8 +1925,18 @@ class TcastController {
                     sizeBytes = item.sizeBytes,
                     md5 = item.md5
                 )
-                sendRawCommand(cmd, label = "推送本地 APK ${item.appName}")
-                scheduleApkWatchdog(item.id)
+                val sent = sendRawCommand(cmd, label = "推送本地 APK ${item.appName}")
+                if (sent) {
+                    scheduleApkWatchdog(item.id)
+                } else {
+                    _uiState.update { state ->
+                        state.copy(
+                            localApks = state.localApks.map {
+                                if (it.id == item.id) it.copy(status = ApkPushStatus.Failed) else it
+                            }
+                        )
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2146,18 +2222,29 @@ class TcastController {
             if (updateDownloadSeq.value != seq) return@launch
 
             result.onSuccess { filePath ->
-                _uiState.update {
-                    it.copy(
-                        updateDownloadState = AppUpdateDownloadState.ReadyToInstall(
-                            tagName = release.tagName,
-                            filePath = filePath,
-                            fileSizeBytes = latestDownloadedBytes
+                var transitioned = false
+                _uiState.update { state ->
+                    val currentDl = state.updateDownloadState
+                    if (updateDownloadSeq.value == seq &&
+                        (currentDl is AppUpdateDownloadState.Downloading || currentDl is AppUpdateDownloadState.Verifying)
+                    ) {
+                        transitioned = true
+                        state.copy(
+                            updateDownloadState = AppUpdateDownloadState.ReadyToInstall(
+                                tagName = release.tagName,
+                                filePath = filePath,
+                                fileSizeBytes = latestDownloadedBytes
+                            )
                         )
-                    )
+                    } else {
+                        state
+                    }
                 }
+                if (!transitioned || updateDownloadSeq.value != seq) return@onSuccess
                 appendLog(LogDirection.SYS, "更新安装包下载并校验完成", release.assetName)
-                triggerApkInstall(release.tagName, filePath, latestDownloadedBytes)
+                triggerApkInstall(release.tagName, filePath, latestDownloadedBytes, expectedSeq = seq)
             }.onFailure { err ->
+                if (updateDownloadSeq.value != seq) return@onFailure
                 val msg = err.message?.takeIf { it.isNotBlank() } ?: "下载更新失败，请检查网络连接"
                 _uiState.update {
                     it.copy(
@@ -2186,17 +2273,19 @@ class TcastController {
 
     fun installDownloadedUpdate() {
         val ready = _uiState.value.updateDownloadState as? AppUpdateDownloadState.ReadyToInstall ?: return
-        triggerApkInstall(ready.tagName, ready.filePath, ready.fileSizeBytes)
+        triggerApkInstall(ready.tagName, ready.filePath, ready.fileSizeBytes, expectedSeq = updateDownloadSeq.value)
     }
 
-    private fun triggerApkInstall(tagName: String, filePath: String, fileSizeBytes: Long) {
-        val seq = updateDownloadSeq.value
+    private fun triggerApkInstall(tagName: String, filePath: String, fileSizeBytes: Long, expectedSeq: Long) {
+        if (updateDownloadSeq.value != expectedSeq) return
         val result = PlatformBridge.installAppUpdate(filePath) { asyncResult ->
-            if (updateDownloadSeq.value == seq) {
+            if (updateDownloadSeq.value == expectedSeq) {
                 handleUpdateInstallResult(tagName, filePath, fileSizeBytes, asyncResult)
             }
         }
-        handleUpdateInstallResult(tagName, filePath, fileSizeBytes, result)
+        if (updateDownloadSeq.value == expectedSeq) {
+            handleUpdateInstallResult(tagName, filePath, fileSizeBytes, result)
+        }
     }
 
     private fun handleUpdateInstallResult(
@@ -2630,8 +2719,16 @@ class TcastController {
                     baseResult.onSuccess { withProfile ->
                         lastFailedRefreshToken = null
                         lastFailedRefreshAtMs = 0L
-                        PlatformBridge.saveCloudSession(withProfile)
-                        _uiState.update { it.copy(cloud = it.cloud.copy(session = withProfile)) }
+                        if (epoch == cloudSessionEpoch) {
+                            PlatformBridge.saveCloudSession(withProfile)
+                            _uiState.update { state ->
+                                if (epoch == cloudSessionEpoch && state.cloud.session?.accountId == current.accountId) {
+                                    state.copy(cloud = state.cloud.copy(session = withProfile))
+                                } else {
+                                    state
+                                }
+                            }
+                        }
                     }
                 }
                 if (epoch != cloudSessionEpoch) return@launchCloudJob
@@ -2678,10 +2775,17 @@ class TcastController {
         emitToast("已退出 TCL 账号并清除本地凭证")
         appendLog(LogDirection.SYS, "已退出 TCL 账号并清除凭证")
         scope.launch {
-            // Re-verify disk cleanup once any cancelled refresh releases cloudAuthMutex
+            // Re-verify disk and memory cleanup once any cancelled refresh releases cloudAuthMutex
             cloudAuthMutex.withLock {
                 if (cloudSessionEpoch == logoutEpoch) {
                     PlatformBridge.clearCloudSession()
+                    _uiState.update { state ->
+                        if (cloudSessionEpoch == logoutEpoch) {
+                            state.copy(cloud = CloudRemoteUiState())
+                        } else {
+                            state
+                        }
+                    }
                 }
             }
             if (prevSession != null) {
@@ -2708,6 +2812,7 @@ class TcastController {
                 }
                 if (epoch != cloudSessionEpoch || familyRefreshSeq.value != mySeq) return@launchCloudJob
                 result.onSuccess { family ->
+                    var selectionChanged = false
                     _uiState.update { state ->
                         val prevSel = state.cloud.selectedDeviceId
                         val nextSel = when {
@@ -2715,13 +2820,19 @@ class TcastController {
                             else -> family.devices.firstOrNull { it.isOnline }?.deviceId
                                 ?: family.devices.firstOrNull()?.deviceId
                         }
+                        selectionChanged = prevSel != null && nextSel != prevSel
                         state.copy(
                             cloud = state.cloud.copy(
                                 familyInfo = family,
                                 selectedDeviceId = nextSel,
+                                snapshotState = if (selectionChanged) CloudSnapshotState.Idle else state.cloud.snapshotState,
                                 lastError = null
                             )
                         )
+                    }
+                    if (selectionChanged) {
+                        snapshotJob?.cancel()
+                        snapshotJob = null
                     }
                     if (!silent) emitToast("已同步远程家庭：${family.devices.size} 台电视")
                     appendLog(
@@ -2819,19 +2930,25 @@ class TcastController {
                             first
                         }
                     }
-                    if (!isActive || epoch != cloudSessionEpoch) return@launchCloudJob
+                    if (!isActive || epoch != cloudSessionEpoch || _uiState.value.cloud.selectedDevice?.deviceId != device.deviceId) {
+                        return@launchCloudJob
+                    }
                     imgRes.onSuccess { bytes ->
                         val timeText = PlatformBridge.formatClockTime(PlatformBridge.currentTimeMillis())
-                        _uiState.update {
-                            it.copy(
-                                cloud = it.cloud.copy(
-                                    snapshotState = CloudSnapshotState.Loaded(
-                                        imageUrl = url,
-                                        imageBytes = bytes,
-                                        capturedAtText = timeText
+                        _uiState.update { state ->
+                            if (state.cloud.selectedDevice?.deviceId != device.deviceId) {
+                                state
+                            } else {
+                                state.copy(
+                                    cloud = state.cloud.copy(
+                                        snapshotState = CloudSnapshotState.Loaded(
+                                            imageUrl = url,
+                                            imageBytes = bytes,
+                                            capturedAtText = timeText
+                                        )
                                     )
                                 )
-                            )
+                            }
                         }
                         emitToast("已获取电视远程截屏")
                         appendLog(LogDirection.RX, "远程截屏获取成功", "${bytes.size} bytes")
@@ -2983,13 +3100,20 @@ class TcastController {
                 if (epoch != cloudSessionEpoch) return@launchCloudJob
                 res.onSuccess { updatedFamily ->
                     if (updatedFamily.devices.isNotEmpty()) {
-                        _uiState.update {
-                            it.copy(
-                                cloud = it.cloud.copy(
+                        var selectionChanged = false
+                        _uiState.update { state ->
+                            selectionChanged = state.cloud.selectedDeviceId != null && state.cloud.selectedDeviceId != tvDeviceId
+                            state.copy(
+                                cloud = state.cloud.copy(
                                     familyInfo = updatedFamily,
-                                    selectedDeviceId = tvDeviceId
+                                    selectedDeviceId = tvDeviceId,
+                                    snapshotState = if (selectionChanged) CloudSnapshotState.Idle else state.cloud.snapshotState
                                 )
                             )
+                        }
+                        if (selectionChanged) {
+                            snapshotJob?.cancel()
+                            snapshotJob = null
                         }
                     } else {
                         cloudRefreshFamilyInfo(silent = true, useCurrentFamilyId = false)
@@ -3196,8 +3320,16 @@ class TcastController {
                         val newSession = refreshed.getOrThrow()
                         lastFailedRefreshToken = null
                         lastFailedRefreshAtMs = 0L
-                        PlatformBridge.saveCloudSession(newSession)
-                        _uiState.update { it.copy(cloud = it.cloud.copy(session = newSession)) }
+                        if (expectedEpoch == cloudSessionEpoch) {
+                            PlatformBridge.saveCloudSession(newSession)
+                            _uiState.update { state ->
+                                if (expectedEpoch == cloudSessionEpoch && state.cloud.session?.accountId == latest.accountId) {
+                                    state.copy(cloud = state.cloud.copy(session = newSession))
+                                } else {
+                                    state
+                                }
+                            }
+                        }
                         newSession
                     } else {
                         lastFailedRefreshToken = latest.refreshToken
@@ -3210,6 +3342,7 @@ class TcastController {
             }
         } ?: return first
 
+        if (expectedEpoch != cloudSessionEpoch) return Result.failure(CancellationException("会话已变更"))
         return block(refreshedSession)
     }
 
