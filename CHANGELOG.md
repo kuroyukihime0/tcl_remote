@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-24
+
+### Fixed
+- **全面重构局域网自动重连与前后台恢复机制**：
+  - **前后台与局域网生命周期联动**：Android 端接入 `onStart`/`onStop` 与 `ConnectivityManager.NetworkCallback`（Desktop 端接入窗口最小化/恢复监听）；切入后台时自动暂停 UDP 扫描与轮询以省电并避免消耗重试次数，回到前台或 Wi-Fi 恢复时自动重置退避、刷新广播地址、对已有 TCP 会话立即发送探活心跳（识别半开/失效连接），未连接时立即发起快速回连；
+  - **移除 3 次失败永久锁死限制，改为前台指数退避主动回连**：启动与断线后按 `2s → 3s → 6s → 10s → 15s` 退避静默探测已记忆电视 `IP:6553`（无状态栏闪烁与日志刷屏），且当打开 App 后再点亮电视收到新上线 UDP 广播时立刻重置退避、秒级自动重连；
+  - **修复 `matchesRemembered()` 双网卡/格式差异导致的 MAC 匹配失效**：比对前对 MAC 去除分隔符归一化，并保留同 IP 兜底匹配，同时在 DHCP 变更电视 IP 时同步更新记忆地址；
+  - **UDP 扫描线程异常自愈与动态广播刷新**：网络波动或切网引发的 `SocketException` 不再导致扫描线程永久退出，自动延迟 2 秒重建 Socket 并定期刷新最新子网广播地址；
+  - **统一断线回收入口**：命令发送报错、心跳超时与 `onDisconnected` 统一走 `handleDeadSession()` 清理失效会话并自动触发回连。
+
 ## [1.8.1] - 2026-12-18
 
 ### Added
@@ -192,7 +202,8 @@
 - 深色沉浸协议控制台：实时收发日志监控、预设协议指令与原始指令直发，并适配移动端输入法抬起布局。
 - 全平台双层柔色应用图标（Android Adaptive Icon / macOS `.icns` / Windows `.ico` / Linux `.png`）及 GitHub Actions 全平台构建发布流水线。
 
-[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.1...develop
+[Unreleased]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.2...develop
+[1.8.2]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/kuroyukihime0/tcl_remote/compare/v1.7.2...v1.7.3
